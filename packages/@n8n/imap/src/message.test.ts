@@ -1,6 +1,83 @@
-import type { MessageStructureObject } from 'imapflow';
+import type { FetchMessageObject, MessageStructureObject } from 'imapflow';
 
-import { toMessageParts } from './body-structure';
+import { toFetchQuery, toMessage, toMessageParts } from './message';
+
+const fetched = (overrides: Partial<FetchMessageObject> = {}) =>
+	({ uid: 7, ...overrides }) as FetchMessageObject;
+
+describe('toFetchQuery', () => {
+	it('always requests the attributes every caller reads', () => {
+		expect(toFetchQuery({})).toEqual({ uid: true, flags: true, internalDate: true, size: true });
+	});
+
+	it.each([
+		['source', { source: true }],
+		['headers', { headers: true }],
+		['bodyStructure', { bodyStructure: true }],
+	] as const)('requests %s on demand', (_name, options) => {
+		expect(toFetchQuery(options)).toMatchObject(options);
+	});
+
+	it('requests the text section as a body part', () => {
+		expect(toFetchQuery({ text: true })).toMatchObject({ bodyParts: ['text'] });
+	});
+
+	it('maps the combination the node actually sends', () => {
+		expect(toFetchQuery({ headers: true, bodyStructure: true })).toEqual({
+			uid: true,
+			flags: true,
+			internalDate: true,
+			size: true,
+			headers: true,
+			bodyStructure: true,
+		});
+	});
+});
+
+describe('toMessage', () => {
+	it('maps the attributes imapflow reports', () => {
+		const message = toMessage(
+			fetched({
+				flags: new Set(['\\Seen']),
+				internalDate: new Date('2024-01-02T03:04:05.000Z'),
+				size: 128,
+				bodyStructure: { type: 'text/plain' } as MessageStructureObject,
+			}),
+		);
+
+		expect(message).toMatchObject({
+			uid: 7,
+			flags: ['\\Seen'],
+			date: new Date('2024-01-02T03:04:05.000Z'),
+			size: 128,
+			bodyStructure: { type: 'text/plain' },
+		});
+	});
+
+	it('leaves the date unset when the server reports no internal date', () => {
+		expect(toMessage(fetched()).date).toBeUndefined();
+	});
+
+	it('parses the headers', () => {
+		const message = toMessage(
+			fetched({ headers: Buffer.from('Subject: hi\r\nFrom: a@b\r\n\r\n') }),
+		);
+
+		expect(message.headers).toEqual({ subject: ['hi'], from: ['a@b'] });
+	});
+
+	it('decodes the text section from imapflow lowercased body-part map', () => {
+		const message = toMessage(fetched({ bodyParts: new Map([['text', Buffer.from('raw body')]]) }));
+
+		expect(message.text).toBe('raw body');
+	});
+
+	it('omits the sections that were not requested', () => {
+		const message = toMessage(fetched());
+
+		expect(message).toEqual({ uid: 7, flags: [] });
+	});
+});
 
 describe('toMessageParts', () => {
 	it('flattens a single-part text/plain message to partID "1"', () => {
@@ -18,7 +95,6 @@ describe('toMessageParts', () => {
 				type: 'text',
 				subtype: 'plain',
 				params: { charset: 'UTF-8' },
-				encoding: '7bit',
 				disposition: null,
 			},
 		]);
@@ -63,7 +139,6 @@ describe('toMessageParts', () => {
 				type: 'text',
 				subtype: 'plain',
 				params: { charset: 'UTF-8' },
-				encoding: '7bit',
 				disposition: null,
 			},
 			{
@@ -71,7 +146,6 @@ describe('toMessageParts', () => {
 				type: 'application',
 				subtype: 'pdf',
 				params: { name: 'invoice.pdf' },
-				encoding: 'base64',
 				disposition: { type: 'attachment', params: { filename: 'invoice.pdf' } },
 			},
 			{
@@ -79,7 +153,6 @@ describe('toMessageParts', () => {
 				type: 'image',
 				subtype: 'png',
 				params: null,
-				encoding: 'base64',
 				disposition: { type: 'attachment', params: null },
 			},
 		]);
@@ -148,7 +221,6 @@ describe('toMessageParts', () => {
 				type: 'text',
 				subtype: 'plain',
 				params: { charset: 'UTF-8' },
-				encoding: '7bit',
 				disposition: null,
 			},
 			{
@@ -156,7 +228,6 @@ describe('toMessageParts', () => {
 				type: 'text',
 				subtype: 'html',
 				params: { charset: 'UTF-8' },
-				encoding: '7bit',
 				disposition: null,
 			},
 			{
@@ -164,7 +235,6 @@ describe('toMessageParts', () => {
 				type: 'image',
 				subtype: 'gif',
 				params: { name: 'inline.gif' },
-				encoding: 'base64',
 				disposition: { type: 'inline', params: { filename: 'inline.gif' } },
 			},
 			{
@@ -172,7 +242,6 @@ describe('toMessageParts', () => {
 				type: 'application',
 				subtype: 'zip',
 				params: { name: 'bundle.zip' },
-				encoding: 'base64',
 				disposition: { type: 'attachment', params: { filename: 'bundle.zip' } },
 			},
 		]);
@@ -244,7 +313,6 @@ describe('toMessageParts', () => {
 				type: 'text',
 				subtype: 'plain',
 				params: { charset: 'UTF-8' },
-				encoding: '7bit',
 				disposition: null,
 			},
 			{
@@ -252,50 +320,7 @@ describe('toMessageParts', () => {
 				type: 'message',
 				subtype: 'rfc822',
 				params: { name: 'forwarded.eml' },
-				encoding: '7bit',
 				disposition: { type: 'attachment', params: { filename: 'forwarded.eml' } },
-			},
-		]);
-	});
-
-	it('keeps encoding null when the server omits it', () => {
-		const bodyStructure: MessageStructureObject = {
-			childNodes: [
-				{
-					part: '1',
-					type: 'text/plain',
-					parameters: { charset: 'utf-8' },
-					size: 2464,
-					lineCount: 51,
-				},
-				{
-					part: '2',
-					type: 'text/html',
-					parameters: { charset: 'utf-8' },
-					size: 9834,
-					lineCount: 152,
-				},
-			],
-			type: 'multipart/alternative',
-			parameters: { boundary: 'Apple-Mail-1' },
-		};
-
-		expect(toMessageParts(bodyStructure)).toStrictEqual([
-			{
-				partID: '1',
-				type: 'text',
-				subtype: 'plain',
-				params: { charset: 'utf-8' },
-				encoding: null,
-				disposition: null,
-			},
-			{
-				partID: '2',
-				type: 'text',
-				subtype: 'html',
-				params: { charset: 'utf-8' },
-				encoding: null,
-				disposition: null,
 			},
 		]);
 	});

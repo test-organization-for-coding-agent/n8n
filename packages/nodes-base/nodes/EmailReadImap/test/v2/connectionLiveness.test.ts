@@ -9,7 +9,7 @@ import { EmailReadImapV2 } from '../../v2/EmailReadImapV2.node';
 
 const { connectMock } = vi.hoisted(() => ({ connectMock: vi.fn() }));
 
-vi.mock('@n8n/imap', () => ({ connect: connectMock }));
+vi.mock('@n8n/imap', () => ({ ImapSimple: { connect: connectMock } }));
 vi.mock('../../v2/utils', () => ({ getNewEmails: vi.fn().mockResolvedValue(undefined) }));
 
 const neverSettles = async <T>(): Promise<T> => await new Promise<T>(() => {});
@@ -19,7 +19,8 @@ const createConnection = () =>
 		openBox: vi.fn().mockResolvedValue({}),
 		end: vi.fn(),
 		search: vi.fn().mockResolvedValue([]),
-		getPartData: vi.fn(),
+		downloadText: vi.fn(),
+		downloadAttachments: vi.fn(),
 		addFlags: vi.fn().mockResolvedValue(undefined),
 	});
 

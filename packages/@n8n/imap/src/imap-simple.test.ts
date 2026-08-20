@@ -1,15 +1,16 @@
 import { EventEmitter } from 'events';
-import type { ImapFlow } from 'imapflow';
-import { mock } from 'vitest-mock-extended';
+import { ImapFlow, type ImapFlowOptions } from 'imapflow';
 
 import { ConnectionLostError } from './errors';
 import { ImapSimple } from './imap-simple';
-import type { ImapSimpleOptions, Message, MessagePart } from './types';
+import type { ImapSimpleOptions, Message } from './types';
 
 const LOGOUT_GRACE_PERIOD = 2000;
 
 class FakeImapFlow extends EventEmitter {
 	usable = true;
+
+	connect = vi.fn().mockResolvedValue(undefined);
 
 	search = vi.fn();
 
@@ -26,7 +27,13 @@ class FakeImapFlow extends EventEmitter {
 	logout = vi.fn().mockResolvedValue(true);
 
 	close = vi.fn();
+
+	constructor(readonly options?: ImapFlowOptions) {
+		super();
+	}
 }
+
+vi.mock('imapflow', () => ({ ImapFlow: vi.fn() }));
 
 const setup = (options: Pick<ImapSimpleOptions, 'onMail' | 'onUpdate'> = {}) => {
 	const client = new FakeImapFlow();
@@ -38,49 +45,28 @@ async function* yielding<T>(...values: T[]) {
 	for (const value of values) yield value;
 }
 
-const aMessage = (uid: number): Message => ({ attributes: { uid, flags: [] }, parts: [] });
+const aMessage = (uid: number, bodyStructure?: Message['bodyStructure']): Message => ({
+	uid,
+	flags: [],
+	bodyStructure,
+});
 
 describe('search', () => {
-	it('maps imapflow attributes onto the node-imap shape', async () => {
+	it('fetches the messages the criteria matched', async () => {
 		const { client, connection } = setup();
 		client.search.mockResolvedValue([7]);
 		client.fetch.mockReturnValue(
 			yielding({
 				uid: 7,
 				flags: new Set(['\\Seen']),
-				internalDate: new Date('2024-01-02T03:04:05.000Z'),
-				size: 128,
-				bodyStructure: { type: 'text/plain' },
 				bodyParts: new Map([['text', Buffer.from('hi')]]),
 			}),
 		);
 
-		const messages = await connection.search(['UNSEEN'], { bodies: ['TEXT'], struct: true });
+		const messages = await connection.search({ seen: false }, { text: true });
 
 		expect(client.search).toHaveBeenCalledWith({ seen: false }, { uid: true });
-		expect(messages).toEqual([
-			{
-				attributes: {
-					uid: 7,
-					flags: ['\\Seen'],
-					date: new Date('2024-01-02T03:04:05.000Z'),
-					size: 128,
-					struct: { type: 'text/plain' },
-				},
-				parts: [{ which: 'TEXT', size: 2, body: 'hi' }],
-			},
-		]);
-	});
-
-	it('leaves the date unset when the server reports no internal date', async () => {
-		const { client, connection } = setup();
-		client.search.mockResolvedValue([7]);
-		client.fetch.mockReturnValue(yielding({ uid: 7 }));
-
-		const [message] = await connection.search(['ALL'], {});
-
-		expect(message.attributes.date).toBeUndefined();
-		expect(message.attributes.flags).toEqual([]);
+		expect(messages).toEqual([{ uid: 7, flags: ['\\Seen'], text: 'hi' }]);
 	});
 
 	it('fetches the oldest matches up to the limit', async () => {
@@ -88,7 +74,7 @@ describe('search', () => {
 		client.search.mockResolvedValue([1, 2, 3, 4]);
 		client.fetch.mockReturnValue(yielding({ uid: 1 }, { uid: 2 }));
 
-		await connection.search(['ALL'], {}, 2);
+		await connection.search({ all: true }, {}, 2);
 
 		expect(client.fetch).toHaveBeenCalledWith([1, 2], expect.anything(), { uid: true });
 	});
@@ -98,7 +84,7 @@ describe('search', () => {
 		client.search.mockResolvedValue([1, 2, 3]);
 		client.fetch.mockReturnValue(yielding({ uid: 1 }, { uid: 2 }, { uid: 3 }));
 
-		await connection.search(['ALL'], {}, limit);
+		await connection.search({ all: true }, {}, limit);
 
 		expect(client.fetch).toHaveBeenCalledWith([1, 2, 3], expect.anything(), { uid: true });
 	});
@@ -107,7 +93,7 @@ describe('search', () => {
 		const { client, connection } = setup();
 		client.search.mockResolvedValue([]);
 
-		await expect(connection.search(['ALL'], {})).resolves.toEqual([]);
+		await expect(connection.search({ all: true }, {})).resolves.toEqual([]);
 		expect(client.fetch).not.toHaveBeenCalled();
 	});
 
@@ -116,7 +102,7 @@ describe('search', () => {
 		client.search.mockResolvedValue([1]);
 		client.fetch.mockReturnValue(yielding());
 
-		await expect(connection.search(['ALL'], {})).resolves.toEqual([]);
+		await expect(connection.search({ all: true }, {})).resolves.toEqual([]);
 	});
 
 	it('throws ConnectionLostError when the fetch yields nothing on a dead connection', async () => {
@@ -125,7 +111,7 @@ describe('search', () => {
 		client.fetch.mockReturnValue(yielding());
 		client.usable = false;
 
-		await expect(connection.search(['ALL'], {})).rejects.toThrow(ConnectionLostError);
+		await expect(connection.search({ all: true }, {})).rejects.toThrow(ConnectionLostError);
 	});
 
 	it('throws ConnectionLostError when the search settles false on a dead connection', async () => {
@@ -133,39 +119,100 @@ describe('search', () => {
 		client.search.mockResolvedValue(false);
 		client.usable = false;
 
-		await expect(connection.search(['ALL'], {})).rejects.toThrow(ConnectionLostError);
+		await expect(connection.search({ all: true }, {})).rejects.toThrow(ConnectionLostError);
 	});
 
 	it('names the command when the search settles false on a live connection', async () => {
 		const { client, connection } = setup();
 		client.search.mockResolvedValue(false);
 
-		await expect(connection.search(['ALL'], {})).rejects.toThrow('IMAP SEARCH did not complete');
+		await expect(connection.search({ all: true }, {})).rejects.toThrow(
+			'IMAP SEARCH did not complete',
+		);
 	});
 });
 
-describe('getPartData', () => {
-	const part = mock<MessagePart>({ partID: '2' });
+describe('downloadText', () => {
+	const alternative = {
+		type: 'multipart/alternative',
+		childNodes: [
+			{ type: 'text/plain', part: '1' },
+			{ type: 'text/html', part: '2' },
+		],
+	};
 
-	it('concatenates the downloaded chunks', async () => {
+	it('downloads the first part of the requested subtype', async () => {
 		const { client, connection } = setup();
 		client.download.mockResolvedValue({
-			content: yielding(Buffer.from('hello '), Buffer.from('world')),
+			content: yielding(Buffer.from('<p>hello '), Buffer.from('world</p>')),
 		});
 
-		const data = await connection.getPartData(aMessage(42), part);
+		const text = await connection.downloadText(aMessage(42, alternative), 'html');
 
 		expect(client.download).toHaveBeenCalledWith('42', '2', expect.objectContaining({ uid: true }));
-		expect(data.toString()).toBe('hello world');
+		expect(text).toBe('<p>hello world</p>');
 	});
 
 	it('accepts string chunks', async () => {
 		const { client, connection } = setup();
 		client.download.mockResolvedValue({ content: yielding('hello world') });
 
-		const data = await connection.getPartData(aMessage(42), part);
+		expect(await connection.downloadText(aMessage(42, alternative), 'plain')).toBe('hello world');
+	});
 
-		expect(data.toString()).toBe('hello world');
+	it('returns nothing when the message has no such part', async () => {
+		const { client, connection } = setup();
+
+		expect(await connection.downloadText(aMessage(42, alternative), 'calendar')).toBe('');
+		expect(client.download).not.toHaveBeenCalled();
+	});
+
+	it('returns nothing when the message has no structure', async () => {
+		const { connection } = setup();
+
+		expect(await connection.downloadText(aMessage(42), 'plain')).toBe('');
+	});
+
+	it('returns nothing when the part cannot be downloaded', async () => {
+		const { client, connection } = setup();
+		client.download.mockRejectedValue(new Error('NO [SERVERBUG]'));
+
+		expect(await connection.downloadText(aMessage(42, alternative), 'plain')).toBe('');
+	});
+});
+
+describe('downloadAttachments', () => {
+	const withAttachments = {
+		type: 'multipart/mixed',
+		childNodes: [
+			{ type: 'text/plain', part: '1' },
+			{
+				type: 'application/pdf',
+				part: '2',
+				disposition: 'attachment',
+				dispositionParameters: { filename: 'invoice.pdf' },
+			},
+			{ type: 'image/png', part: '3', disposition: 'attachment' },
+		],
+	};
+
+	it('downloads every attachment part with its filename', async () => {
+		const { client, connection } = setup();
+		client.download.mockImplementation(async () => ({ content: yielding(Buffer.from('bytes')) }));
+
+		const attachments = await connection.downloadAttachments(aMessage(42, withAttachments));
+
+		expect(attachments).toEqual([
+			{ filename: 'invoice.pdf', content: Buffer.from('bytes') },
+			{ filename: undefined, content: Buffer.from('bytes') },
+		]);
+	});
+
+	it('returns nothing when the message has no structure', async () => {
+		const { client, connection } = setup();
+
+		expect(await connection.downloadAttachments(aMessage(42))).toEqual([]);
+		expect(client.download).not.toHaveBeenCalled();
 	});
 
 	it('throws ConnectionLostError when the download has no content on a dead connection', async () => {
@@ -173,14 +220,16 @@ describe('getPartData', () => {
 		client.download.mockResolvedValue({});
 		client.usable = false;
 
-		await expect(connection.getPartData(aMessage(42), part)).rejects.toThrow(ConnectionLostError);
+		await expect(connection.downloadAttachments(aMessage(42, withAttachments))).rejects.toThrow(
+			ConnectionLostError,
+		);
 	});
 
 	it('names the command when the download has no content on a live connection', async () => {
 		const { client, connection } = setup();
 		client.download.mockResolvedValue({});
 
-		await expect(connection.getPartData(aMessage(42), part)).rejects.toThrow(
+		await expect(connection.downloadAttachments(aMessage(42, withAttachments))).rejects.toThrow(
 			'IMAP FETCH did not complete',
 		);
 	});
@@ -370,5 +419,60 @@ describe('end', () => {
 		await vi.advanceTimersByTimeAsync(LOGOUT_GRACE_PERIOD);
 
 		expect(client.close).not.toHaveBeenCalled();
+	});
+});
+
+describe('connect', () => {
+	const IDLE_INTERVAL = 1000;
+	const INACTIVITY_TIMEOUT = 4000;
+
+	let connecting: FakeImapFlow;
+
+	const imapOptions = (overrides: Partial<ImapSimpleOptions['imap']> = {}) => ({
+		user: 'user',
+		password: 'password',
+		host: 'imap.example.com',
+		port: 993,
+		tls: true,
+		tlsOptions: { rejectUnauthorized: false },
+		authTimeout: 20000,
+		idleInterval: IDLE_INTERVAL,
+		...overrides,
+	});
+
+	const openConnection = async (options: Partial<ImapSimpleOptions> = {}) =>
+		await ImapSimple.connect({
+			imap: imapOptions(),
+			inactivityTimeout: INACTIVITY_TIMEOUT,
+			...options,
+		});
+
+	beforeEach(() => {
+		vi.mocked(ImapFlow).mockImplementation(function (options) {
+			connecting = new FakeImapFlow(options);
+			return connecting as unknown as ImapFlow;
+		});
+	});
+
+	it('maps the options onto imapflow', async () => {
+		await openConnection();
+
+		expect(connecting.options).toMatchObject({
+			host: 'imap.example.com',
+			port: 993,
+			secure: true,
+			tls: { rejectUnauthorized: false },
+			auth: { user: 'user', pass: 'password' },
+			maxIdleTime: IDLE_INTERVAL,
+			socketTimeout: INACTIVITY_TIMEOUT,
+			connectionTimeout: 20000,
+			greetingTimeout: 20000,
+		});
+	});
+
+	it('connects in the clear when tls is unset', async () => {
+		await openConnection({ imap: imapOptions({ tls: undefined }) });
+
+		expect(connecting.options?.secure).toBe(false);
 	});
 });

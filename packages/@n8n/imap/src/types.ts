@@ -24,9 +24,9 @@ export interface ImapSimpleOptions {
 	 * Milliseconds to wait for a server response before treating the connection as
 	 * dead, reporting `error` and closing.
 	 *
-	 * An open IDLE suspends this, so it only bites once IDLE is broken — which makes
-	 * it useless without `idleInterval`, and puts worst-case detection at
-	 * `idleInterval + inactivityTimeout`.
+	 * An open IDLE suspends this, so it only bites once IDLE is broken — which makes it
+	 * useless without `idleInterval`. imapflow spends the first timeout on a recovery NOOP,
+	 * so a dead connection is reported after two of them.
 	 */
 	inactivityTimeout?: number;
 
@@ -37,48 +37,31 @@ export interface ImapSimpleOptions {
 	onUpdate?: (info: FlagsEvent) => void;
 }
 
-/**
- * One leaf part of a message's MIME structure. Type, subtype, disposition and
- * parameter keys all arrive lowercased; `null` means the server sent nothing.
- */
-export interface MessagePart {
-	partID: string;
-	/** Reported only; `getPartData` decodes without it. */
-	encoding: string | null;
-	type: string;
-	subtype: string;
-	params: Record<string, string> | null;
-	disposition: {
-		type: string;
-		params: Record<string, string> | null;
-	} | null;
+/** Which parts of a message to retrieve; each one lands on the `Message` field of the same name. */
+export interface FetchOptions {
+	/** The entire message, headers included, exactly as stored. */
+	source?: boolean;
+	headers?: boolean;
+	text?: boolean;
+	/** Required by `downloadText` and `downloadAttachments`. */
+	bodyStructure?: boolean;
 }
 
-export interface MessageBodyPart {
-	/** The requested section: `''` for the whole message, `HEADER`, `TEXT`, or a part id. */
-	which: string;
-	size: number;
-	/** Parsed object for `HEADER`, `Buffer` for the whole message, raw string otherwise. */
-	body: string | Buffer | Record<string, string[]>;
-}
-
-export interface MessageAttributes {
+export interface Message {
 	uid: number;
 	flags: string[];
 	date?: Date;
 	size?: number;
-	struct?: MessageStructureObject;
+	source?: Buffer;
+	/** Names lowercased, values MIME-decoded. */
+	headers?: Record<string, string[]>;
+	/** Everything after the headers, still transfer-encoded. */
+	text?: string;
+	bodyStructure?: MessageStructureObject;
 }
 
-export interface Message {
-	attributes: MessageAttributes;
-	parts: MessageBodyPart[];
-}
-
-/** Which message sections to retrieve, in node-imap's vocabulary. */
-export interface FetchOptions {
-	/** Section names. `''` means the entire raw message. */
-	bodies?: string[];
-	/** Also retrieve the MIME structure into `attributes.struct`. */
-	struct?: boolean;
+export interface Attachment {
+	filename?: string;
+	/** Transfer-encoding and charset already decoded. */
+	content: Buffer;
 }

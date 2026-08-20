@@ -14,23 +14,17 @@ describe('Test IMap V2 utils', () => {
 		});
 
 		const message = {
-			attributes: {
-				uuid: 1,
-				uid: 873,
-				struct: {},
-			},
-			parts: [
-				{ which: '', body: 'Body content' },
-				{ which: 'HEADER', body: 'h' },
-				{ which: 'TEXT', body: 'txt' },
-			],
+			uid: 873,
+			source: 'Body content',
+			headers: { subject: ['Hello'] },
+			text: 'txt',
 		};
 
 		const imapConnection = mock<ImapSimple>({
-			search: vi.fn().mockReturnValue(Promise.resolve([message])),
+			search: vi.fn().mockResolvedValue([message]),
+			downloadText: vi.fn().mockResolvedValue('text'),
+			downloadAttachments: vi.fn().mockResolvedValue([]),
 		});
-		const getText = vi.fn().mockReturnValue('text');
-		const getAttachment = vi.fn().mockReturnValue(['attachment']);
 
 		it('should return new emails', async () => {
 			const expectedResults = [
@@ -55,9 +49,8 @@ describe('Test IMap V2 utils', () => {
 						json: {
 							textHtml: 'text',
 							textPlain: 'text',
-							metadata: {
-								'0': 'h',
-							},
+							metadata: {},
+							subject: 'Hello',
 							attributes: {
 								uid: 873,
 							},
@@ -85,10 +78,8 @@ describe('Test IMap V2 utils', () => {
 				const onEmailBatch = vi.fn();
 				await getNewEmails.call(triggerFunctions, {
 					imapConnection,
-					searchCriteria: [],
+					searchCriteria: ['UNSEEN'],
 					postProcessAction: '',
-					getText,
-					getAttachment,
 					onEmailBatch,
 				});
 
@@ -100,10 +91,7 @@ describe('Test IMap V2 utils', () => {
 		const rawEmailWithDate = 'Date: Wed, 01 Jan 2020 12:00:00 +0000\r\nSubject: Hello\r\n\r\nBody';
 
 		const resolveEmailWithDate = async (typeVersion: number) => {
-			const messageWithDate = {
-				attributes: { uuid: 1, uid: 950, struct: {} },
-				parts: [{ which: '', body: rawEmailWithDate }],
-			};
+			const messageWithDate = { uid: 950, source: rawEmailWithDate };
 			const localConnection = mock<ImapSimple>({
 				search: vi.fn().mockResolvedValue([messageWithDate]),
 			});
@@ -118,10 +106,8 @@ describe('Test IMap V2 utils', () => {
 			const onEmailBatch = vi.fn();
 			await getNewEmails.call(triggerFunctions, {
 				imapConnection: localConnection,
-				searchCriteria: [],
+				searchCriteria: ['UNSEEN'],
 				postProcessAction: '',
-				getText,
-				getAttachment,
 				onEmailBatch,
 			});
 			return onEmailBatch.mock.calls[0][0][0] as { json: { date: unknown } };
@@ -138,10 +124,7 @@ describe('Test IMap V2 utils', () => {
 		});
 
 		it('should skip emails with missing HEADER part in simple format', async () => {
-			const messageWithoutHeader = {
-				attributes: { uuid: 1, uid: 900, struct: {} },
-				parts: [{ which: 'TEXT', body: 'txt' }],
-			};
+			const messageWithoutHeader = { uid: 900, text: 'txt' };
 
 			const localConnection = mock<ImapSimple>({
 				search: vi.fn().mockResolvedValue([messageWithoutHeader]),
@@ -155,10 +138,8 @@ describe('Test IMap V2 utils', () => {
 			const onEmailBatch = vi.fn();
 			await getNewEmails.call(triggerFunctions, {
 				imapConnection: localConnection,
-				searchCriteria: [],
+				searchCriteria: ['UNSEEN'],
 				postProcessAction: 'nothing',
-				getText,
-				getAttachment,
 				onEmailBatch,
 			});
 
@@ -172,25 +153,19 @@ describe('Test IMap V2 utils', () => {
 			const staticData: IDataObject = { lastMessageUid: 873 };
 			const messages = [
 				{
-					attributes: { uuid: 1, uid: 870, struct: {} },
-					parts: [
-						{ which: 'TEXT', body: 'txt' },
-						{ which: 'HEADER', body: { from: ['a@b.com'] } },
-					],
+					uid: 870,
+					headers: { from: ['a@b.com'] },
+					text: 'txt',
 				},
 				{
-					attributes: { uuid: 2, uid: 873, struct: {} },
-					parts: [
-						{ which: 'TEXT', body: 'txt' },
-						{ which: 'HEADER', body: { from: ['b@b.com'] } },
-					],
+					uid: 873,
+					headers: { from: ['b@b.com'] },
+					text: 'txt',
 				},
 				{
-					attributes: { uuid: 3, uid: 875, struct: {} },
-					parts: [
-						{ which: 'TEXT', body: 'txt' },
-						{ which: 'HEADER', body: { from: ['c@b.com'] } },
-					],
+					uid: 875,
+					headers: { from: ['c@b.com'] },
+					text: 'txt',
 				},
 			];
 
@@ -206,10 +181,8 @@ describe('Test IMap V2 utils', () => {
 			const onEmailBatch = vi.fn();
 			await getNewEmails.call(triggerFunctions, {
 				imapConnection: localConnection,
-				searchCriteria: [],
+				searchCriteria: ['UNSEEN'],
 				postProcessAction: 'read',
-				getText,
-				getAttachment,
 				onEmailBatch,
 			});
 
@@ -228,11 +201,9 @@ describe('Test IMap V2 utils', () => {
 			const staticData: IDataObject = { lastMessageUid: 873 };
 			const messages = [
 				{
-					attributes: { uuid: 1, uid: 873, struct: {} },
-					parts: [
-						{ which: 'TEXT', body: 'txt' },
-						{ which: 'HEADER', body: { from: ['a@b.com'] } },
-					],
+					uid: 873,
+					headers: { from: ['a@b.com'] },
+					text: 'txt',
 				},
 			];
 
@@ -248,10 +219,8 @@ describe('Test IMap V2 utils', () => {
 			const onEmailBatch = vi.fn();
 			await getNewEmails.call(triggerFunctions, {
 				imapConnection: localConnection,
-				searchCriteria: [],
+				searchCriteria: ['UNSEEN'],
 				postProcessAction: 'read',
-				getText,
-				getAttachment,
 				onEmailBatch,
 			});
 
@@ -262,26 +231,20 @@ describe('Test IMap V2 utils', () => {
 		it('should update lastMessageUid between batch iterations to prevent duplicates', async () => {
 			const staticData: IDataObject = {};
 			const batch1 = Array.from({ length: 20 }, (_, i) => ({
-				attributes: { uuid: i + 1, uid: i + 1, struct: {} },
-				parts: [
-					{ which: 'TEXT', body: 'txt' },
-					{ which: 'HEADER', body: { from: [`user${i}@test.com`] } },
-				],
+				uid: i + 1,
+				headers: { from: [`user${i}@test.com`] },
+				text: 'txt',
 			}));
 			const batch2 = [
 				{
-					attributes: { uuid: 20, uid: 20, struct: {} },
-					parts: [
-						{ which: 'TEXT', body: 'txt' },
-						{ which: 'HEADER', body: { from: ['user20@test.com'] } },
-					],
+					uid: 20,
+					headers: { from: ['user20@test.com'] },
+					text: 'txt',
 				},
 				{
-					attributes: { uuid: 21, uid: 21, struct: {} },
-					parts: [
-						{ which: 'TEXT', body: 'txt' },
-						{ which: 'HEADER', body: { from: ['user21@test.com'] } },
-					],
+					uid: 21,
+					headers: { from: ['user21@test.com'] },
+					text: 'txt',
 				},
 			];
 
@@ -303,10 +266,8 @@ describe('Test IMap V2 utils', () => {
 
 			await getNewEmails.call(triggerFunctions, {
 				imapConnection: localConnection,
-				searchCriteria: [],
+				searchCriteria: ['UNSEEN'],
 				postProcessAction: 'nothing',
-				getText,
-				getAttachment,
 				onEmailBatch,
 			});
 

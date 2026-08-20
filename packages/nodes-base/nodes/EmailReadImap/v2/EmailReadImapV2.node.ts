@@ -1,18 +1,10 @@
 import type { ICredentialsDataImap } from '@credentials/Imap.credentials';
 import { isCredentialsDataImap } from '@credentials/Imap.credentials';
-import type {
-	ImapSimple,
-	ImapSimpleOptions,
-	Message,
-	MessagePart,
-	SearchCriteria,
-} from '@n8n/imap';
-import { connect as imapConnect } from '@n8n/imap';
+import { ImapSimple, type ImapSimpleOptions } from '@n8n/imap';
 import isEmpty from 'lodash/isEmpty';
 import { DateTime } from 'luxon';
 import type {
 	ITriggerFunctions,
-	IBinaryData,
 	ICredentialsDecrypted,
 	ICredentialTestFunctions,
 	IDataObject,
@@ -26,6 +18,7 @@ import type {
 } from 'n8n-workflow';
 import { NodeConnectionTypes, NodeOperationError, OperationalError } from 'n8n-workflow';
 
+import { type SearchCriteria } from '../search-criteria';
 import { getNewEmails } from './utils';
 
 /** After this, a forced reconnect is reported so n8n can re-activate the trigger. */
@@ -35,8 +28,8 @@ const RECONNECT_TIMEOUT = 45_000;
 const IDLE_INTERVAL = 120_000;
 
 /**
- * How long a silent server is tolerated once IDLE has been broken. Worst-case
- * detection is therefore `IDLE_INTERVAL + INACTIVITY_TIMEOUT`.
+ * How long a silent server is tolerated once IDLE has been broken. imapflow spends the first
+ * timeout on a recovery NOOP, so a dead connection is normally reported after two of them.
  */
 const INACTIVITY_TIMEOUT = 120_000;
 
@@ -264,7 +257,7 @@ export class EmailReadImapV2 implements INodeType {
 						if (!isEmpty(tlsOptions)) {
 							config.imap.tlsOptions = tlsOptions;
 						}
-						const connection = await imapConnect(config);
+						const connection = await ImapSimple.connect(config);
 						await connection.getBoxes();
 						connection.end();
 					} catch (error) {
@@ -315,64 +308,6 @@ export class EmailReadImapV2 implements INodeType {
 		let closeFunctionWasCalled = false;
 		/** Connections the node itself threw away; their `close` is expected, not a failure. */
 		const discardedConnections = new WeakSet<ImapSimple>();
-
-		const getText = async (
-			parts: MessagePart[],
-			message: Message,
-			subtype: string,
-		): Promise<string> => {
-			if (!message.attributes.struct) {
-				return '';
-			}
-
-			const textParts = parts.filter((part) => {
-				return (
-					part.type.toUpperCase() === 'TEXT' && part.subtype.toUpperCase() === subtype.toUpperCase()
-				);
-			});
-
-			const part = textParts[0];
-			if (!part) {
-				return '';
-			}
-
-			try {
-				const partData = await connection.getPartData(message, part);
-				return partData.toString();
-			} catch {
-				return '';
-			}
-		};
-
-		const getAttachment = async (
-			imapConnection: ImapSimple,
-			parts: MessagePart[],
-			message: Message,
-		): Promise<IBinaryData[]> => {
-			if (!message.attributes.struct) {
-				return [];
-			}
-
-			// Check if the message has attachments and if so get them
-			const attachmentParts = parts.filter(
-				(part) => part.disposition?.type?.toUpperCase() === 'ATTACHMENT',
-			);
-
-			const attachmentPromises = [];
-			let attachmentPromise;
-			for (const attachmentPart of attachmentParts) {
-				attachmentPromise = imapConnection
-					.getPartData(message, attachmentPart)
-					.then(async (partData) => {
-						const fileName = attachmentPart.disposition?.params?.filename;
-						return await this.helpers.prepareBinaryData(partData.buffer, fileName);
-					});
-
-				attachmentPromises.push(attachmentPromise);
-			}
-
-			return await Promise.all(attachmentPromises);
-		};
 
 		const returnedPromise = this.helpers.createDeferredPromise();
 
@@ -441,8 +376,6 @@ export class EmailReadImapV2 implements INodeType {
 								imapConnection: connection,
 								searchCriteria: currentSearchCriteria,
 								postProcessAction,
-								getText,
-								getAttachment,
 								onEmailBatch: async (returnData: INodeExecutionData[]) => {
 									if (returnData.length) {
 										this.emit([returnData]);
@@ -480,7 +413,7 @@ export class EmailReadImapV2 implements INodeType {
 				config.imap.tlsOptions = tlsOptions;
 			}
 
-			return await imapConnect(config).then((conn) => {
+			return await ImapSimple.connect(config).then((conn) => {
 				let errorReported = false;
 
 				conn.on('close', () => {

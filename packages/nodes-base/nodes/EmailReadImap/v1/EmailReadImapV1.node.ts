@@ -1,19 +1,11 @@
-import type {
-	FetchOptions,
-	ImapSimple,
-	ImapSimpleOptions,
-	Message,
-	SearchCriteria,
-} from '@n8n/imap';
-import { connect as imapConnect, getParts } from '@n8n/imap';
-import find from 'lodash/find';
+import { ImapSimple, type FetchOptions, type ImapSimpleOptions } from '@n8n/imap';
 import isEmpty from 'lodash/isEmpty';
 import type { Source as ParserSource } from 'mailparser';
 import { simpleParser } from 'mailparser';
 import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
+
 import type {
 	ITriggerFunctions,
-	IBinaryData,
 	IBinaryKeyData,
 	ICredentialDataDecryptedObject,
 	ICredentialsDecrypted,
@@ -27,6 +19,8 @@ import type {
 	ITriggerResponse,
 	JsonObject,
 } from 'n8n-workflow';
+
+import { toSearchObject, type SearchCriteria } from '../search-criteria';
 
 export async function parseRawEmail(
 	this: ITriggerFunctions,
@@ -232,6 +226,12 @@ const versionDescription: INodeTypeDescription = {
 	],
 };
 
+const FETCH_OPTIONS: Record<string, FetchOptions> = {
+	resolved: { source: true },
+	simple: { headers: true, bodyStructure: true },
+	raw: { text: true },
+};
+
 export class EmailReadImapV1 implements INodeType {
 	description: INodeTypeDescription;
 
@@ -268,7 +268,7 @@ export class EmailReadImapV1 implements INodeType {
 					if (!isEmpty(tlsOptions)) {
 						config.imap.tlsOptions = tlsOptions;
 					}
-					const connection = await imapConnect(config);
+					const connection = await ImapSimple.connect(config);
 					await connection.getBoxes();
 				} catch (error) {
 					return {
@@ -296,63 +296,6 @@ export class EmailReadImapV1 implements INodeType {
 
 		let connection: ImapSimple;
 
-		const getText = async (parts: any[], message: Message, subtype: string): Promise<string> => {
-			if (!message.attributes.struct) {
-				return '';
-			}
-
-			const textParts = parts.filter((part) => {
-				return (
-					part.type.toUpperCase() === 'TEXT' && part.subtype.toUpperCase() === subtype.toUpperCase()
-				);
-			});
-
-			const part = textParts[0];
-			if (!part) {
-				return '';
-			}
-
-			try {
-				const partData = await connection.getPartData(message, part);
-				return partData.toString();
-			} catch {
-				return '';
-			}
-		};
-
-		const getAttachment = async (
-			imapConnection: ImapSimple,
-			parts: any[],
-			message: Message,
-		): Promise<IBinaryData[]> => {
-			if (!message.attributes.struct) {
-				return [];
-			}
-
-			// Check if the message has attachments and if so get them
-			const attachmentParts = parts.filter((part) => {
-				return part.disposition?.type.toUpperCase() === 'ATTACHMENT';
-			});
-
-			const attachmentPromises = [];
-			let attachmentPromise;
-			for (const attachmentPart of attachmentParts) {
-				attachmentPromise = imapConnection
-					.getPartData(message, attachmentPart)
-					.then(async (partData) => {
-						// Return it in the format n8n expects
-						return await this.helpers.prepareBinaryData(
-							partData.buffer,
-							attachmentPart.disposition?.params?.filename,
-						);
-					});
-
-				attachmentPromises.push(attachmentPromise);
-			}
-
-			return await Promise.all(attachmentPromises);
-		};
-
 		// Returns all the new unseen messages
 		const getNewEmails = async (
 			imapConnection: ImapSimple,
@@ -360,19 +303,13 @@ export class EmailReadImapV1 implements INodeType {
 		): Promise<INodeExecutionData[]> => {
 			const format = this.getNodeParameter('format', 0) as string;
 
-			let fetchOptions: FetchOptions = {};
-
-			if (format === 'simple' || format === 'raw') {
-				fetchOptions = { bodies: ['TEXT', 'HEADER'], struct: true };
-			} else if (format === 'resolved') {
-				fetchOptions = { bodies: [''], struct: true };
-			}
-
-			const results = await imapConnection.search(searchCriteria, fetchOptions);
+			const results = await imapConnection.search(
+				toSearchObject(searchCriteria),
+				FETCH_OPTIONS[format] ?? {},
+			);
 
 			const newEmails: INodeExecutionData[] = [];
 			let newEmail: INodeExecutionData;
-			let attachments: IBinaryData[];
 			let propertyName: string;
 
 			// All properties get by default moved to metadata except the ones
@@ -387,24 +324,22 @@ export class EmailReadImapV1 implements INodeType {
 				for (const message of results) {
 					if (
 						staticData.lastMessageUid !== undefined &&
-						message.attributes.uid <= (staticData.lastMessageUid as number)
+						message.uid <= (staticData.lastMessageUid as number)
 					) {
 						continue;
 					}
 					if (
 						staticData.lastMessageUid === undefined ||
-						(staticData.lastMessageUid as number) < message.attributes.uid
+						(staticData.lastMessageUid as number) < message.uid
 					) {
-						staticData.lastMessageUid = message.attributes.uid;
+						staticData.lastMessageUid = message.uid;
 					}
-					const part = find(message.parts, { which: '' });
-
-					if (part === undefined) {
+					if (message.source === undefined) {
 						throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
 					}
 					const parsedEmail = await parseRawEmail.call(
 						this,
-						part.body as Buffer,
+						message.source,
 						dataPropertyAttachmentsPrefixName,
 					);
 
@@ -423,30 +358,26 @@ export class EmailReadImapV1 implements INodeType {
 				for (const message of results) {
 					if (
 						staticData.lastMessageUid !== undefined &&
-						message.attributes.uid <= (staticData.lastMessageUid as number)
+						message.uid <= (staticData.lastMessageUid as number)
 					) {
 						continue;
 					}
 					if (
 						staticData.lastMessageUid === undefined ||
-						(staticData.lastMessageUid as number) < message.attributes.uid
+						(staticData.lastMessageUid as number) < message.uid
 					) {
-						staticData.lastMessageUid = message.attributes.uid;
+						staticData.lastMessageUid = message.uid;
 					}
-					const parts = getParts(message.attributes.struct);
-
 					newEmail = {
 						json: {
-							textHtml: await getText(parts, message, 'html'),
-							textPlain: await getText(parts, message, 'plain'),
+							textHtml: await imapConnection.downloadText(message, 'html'),
+							textPlain: await imapConnection.downloadText(message, 'plain'),
 							metadata: {} as IDataObject,
 						},
 					};
 
-					const messageHeader = message.parts.filter((part) => part.which === 'HEADER');
-
-					const messageBody = messageHeader[0].body as Record<string, string[]>;
-					for (propertyName of Object.keys(messageBody as IDataObject)) {
+					const messageBody = message.headers ?? {};
+					for (propertyName of Object.keys(messageBody)) {
 						if (messageBody[propertyName].length) {
 							if (topLevelProperties.includes(propertyName)) {
 								newEmail.json[propertyName] = messageBody[propertyName][0];
@@ -458,13 +389,19 @@ export class EmailReadImapV1 implements INodeType {
 					}
 
 					if (downloadAttachments) {
-						// Get attachments and add them if any get found
-						attachments = await getAttachment(imapConnection, parts, message);
-						if (attachments.length) {
+						const attachments = await imapConnection.downloadAttachments(message);
+						const binaries = await Promise.all(
+							attachments.map(
+								async ({ content, filename }) =>
+									await this.helpers.prepareBinaryData(content, filename),
+							),
+						);
+
+						if (binaries.length) {
 							newEmail.binary = {};
-							for (let i = 0; i < attachments.length; i++) {
-								newEmail.binary[`${dataPropertyAttachmentsPrefixName}${i}`] = attachments[i];
-							}
+							binaries.forEach((binary, i) => {
+								newEmail.binary![`${dataPropertyAttachmentsPrefixName}${i}`] = binary;
+							});
 						}
 					}
 
@@ -474,25 +411,23 @@ export class EmailReadImapV1 implements INodeType {
 				for (const message of results) {
 					if (
 						staticData.lastMessageUid !== undefined &&
-						message.attributes.uid <= (staticData.lastMessageUid as number)
+						message.uid <= (staticData.lastMessageUid as number)
 					) {
 						continue;
 					}
 					if (
 						staticData.lastMessageUid === undefined ||
-						(staticData.lastMessageUid as number) < message.attributes.uid
+						(staticData.lastMessageUid as number) < message.uid
 					) {
-						staticData.lastMessageUid = message.attributes.uid;
+						staticData.lastMessageUid = message.uid;
 					}
-					const part = find(message.parts, { which: 'TEXT' });
-
-					if (part === undefined) {
+					if (message.text === undefined) {
 						throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
 					}
 					// Return base64 string
 					newEmail = {
 						json: {
-							raw: part.body,
+							raw: message.text,
 						},
 					};
 
@@ -502,7 +437,7 @@ export class EmailReadImapV1 implements INodeType {
 
 			// only mark messages as seen once processing has finished
 			if (postProcessAction === 'read') {
-				const uidList = results.map((e) => e.attributes.uid);
+				const uidList = results.map((e) => e.uid);
 				if (uidList.length > 0) {
 					await imapConnection.addFlags(uidList, '\\SEEN');
 				}
@@ -587,7 +522,7 @@ export class EmailReadImapV1 implements INodeType {
 				config.imap.tlsOptions = tlsOptions;
 			}
 
-			return await imapConnect(config).then(async (conn) => {
+			return await ImapSimple.connect(config).then(async (conn) => {
 				conn.on('error', async (error) => {
 					const errorCode =
 						((error as JsonObject).code as string | undefined)?.toUpperCase() ?? 'UNKNOWN';

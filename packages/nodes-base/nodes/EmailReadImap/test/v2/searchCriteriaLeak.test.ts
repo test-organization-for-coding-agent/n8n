@@ -13,15 +13,20 @@ const mockConnection = Object.assign(new EventEmitter(), {
 	openBox: vi.fn().mockResolvedValue({}),
 	end: vi.fn(),
 	search: vi.fn().mockResolvedValue([]),
-	getPartData: vi.fn(),
+	downloadText: vi.fn(),
+	downloadAttachments: vi.fn(),
 	addFlags: vi.fn().mockResolvedValue(undefined),
 });
 
 vi.mock('@n8n/imap', () => ({
-	connect: vi.fn().mockImplementation(async (config: { onMail?: (n: number) => Promise<void> }) => {
-		capturedOnMail = config.onMail;
-		return mockConnection;
-	}),
+	ImapSimple: {
+		connect: vi
+			.fn()
+			.mockImplementation(async (config: { onMail?: (n: number) => Promise<void> }) => {
+				capturedOnMail = config.onMail;
+				return mockConnection;
+			}),
+	},
 }));
 
 vi.mock('../../v2/utils', () => ({

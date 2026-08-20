@@ -1,4 +1,4 @@
-import type { SearchObject } from 'imapflow';
+import type { SearchObject } from '@n8n/imap';
 
 /** A single node-imap search criterion: a bare atom, or an atom with arguments. */
 export type SearchCriteria = string | [string, ...unknown[]];

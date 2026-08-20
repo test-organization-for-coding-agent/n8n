@@ -1,4 +1,4 @@
-import { connect } from '../src';
+import { ImapSimple } from '../src';
 import { FakeImapServer } from './fake-imap-server';
 
 /**
@@ -42,7 +42,7 @@ function useFakeServer(secure: boolean) {
 			return server;
 		},
 		open: async (overrides: Overrides = {}) =>
-			await connect({
+			await ImapSimple.connect({
 				imap: {
 					user: 'user',
 					password: 'password',

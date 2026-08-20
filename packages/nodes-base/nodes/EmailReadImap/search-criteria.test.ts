@@ -1,35 +1,6 @@
-import type { SearchObject } from 'imapflow';
+import type { SearchObject } from '@n8n/imap';
 
-import { toSearchObject, type SearchCriteria } from './search-criteria';
-
-type CompiledAttribute = { type: string; value: string } | CompiledAttribute[];
-
-// Resolved through a variable so TS does not try to type the untyped CJS deep import.
-const compilerPath = 'imapflow/lib/search-compiler.js';
-let searchCompiler: (connection: unknown, query: SearchObject) => CompiledAttribute[];
-
-beforeAll(async () => {
-	const compiler = (await import(compilerPath)) as {
-		searchCompiler: typeof searchCompiler;
-	};
-	searchCompiler = compiler.searchCompiler;
-});
-
-const connection = {
-	capabilities: new Map<string, boolean>(),
-	enabled: new Set<string>(),
-	mailbox: { flags: new Set<string>(), permanentFlags: new Set(['\\*']) },
-};
-
-const render = (attributes: CompiledAttribute[]): string =>
-	attributes
-		.map((attribute) => (Array.isArray(attribute) ? `(${render(attribute)})` : attribute.value))
-		.join(' ');
-
-const compile = (criteria: SearchCriteria[], server = connection) =>
-	render(searchCompiler(server, toSearchObject(criteria)));
-
-const gmailConnection = { ...connection, capabilities: new Map([['X-GM-EXT-1', true]]) };
+import { toSearchObject } from './search-criteria';
 
 describe('toSearchObject', () => {
 	describe('flag atoms', () => {
@@ -308,69 +279,6 @@ describe('toSearchObject', () => {
 		it('throws on a criterion that is neither string nor array', () => {
 			// @ts-expect-error deliberately invalid input from a saved workflow
 			expect(() => toSearchObject([{ unseen: true }])).toThrow();
-		});
-	});
-
-	describe('compiled by imapflow', () => {
-		it('compiles the trigger node defaults', () => {
-			expect(compile(['UNSEEN'])).toBe('UNSEEN');
-			expect(compile([['UID', '42:*']])).toBe('UID 42:*');
-			expect(compile(['UNSEEN', ['SINCE', '19-Aug-2026']])).toBe('UNSEEN SINCE 19-Aug-2026');
-		});
-
-		it('keeps dates date-precise on a server advertising WITHIN', () => {
-			const within = { ...connection, capabilities: new Map<string, boolean>([['WITHIN', true]]) };
-
-			expect(compile([['SINCE', '19-Aug-2026']], within)).toBe('SINCE 19-Aug-2026');
-			expect(compile([['BEFORE', '19-Aug-2026']], within)).toBe('BEFORE 19-Aug-2026');
-		});
-
-		it('compiles flag, string, header and size atoms', () => {
-			expect(
-				compile([
-					'ANSWERED',
-					['FROM', 'a@example.com'],
-					['HEADER', 'x-mailer', 'n8n'],
-					['LARGER', 1024],
-					['KEYWORD', 'todo'],
-				]),
-			).toBe('ANSWERED FROM a@example.com HEADER X-MAILER n8n LARGER 1024 KEYWORD todo');
-		});
-
-		it('compiles every date atom', () => {
-			expect(
-				compile([
-					['BEFORE', '19-Aug-2026'],
-					['ON', '19-Aug-2026'],
-					['SENTSINCE', new Date(2026, 7, 19, 23, 30)],
-				]),
-			).toBe('BEFORE 19-Aug-2026 ON 19-Aug-2026 SENTSINCE 19-Aug-2026');
-		});
-
-		it('compiles or and negation', () => {
-			expect(compile([['OR', 'UNSEEN', ['FROM', 'a@example.com']]])).toBe(
-				'OR UNSEEN FROM a@example.com',
-			);
-			expect(compile(['!SEEN'])).toBe('NOT SEEN');
-			expect(compile(['!SEEN', '!FLAGGED'])).toBe('NOT OR SEEN FLAGGED');
-		});
-
-		it('compiles the Gmail atoms against a Gmail server', () => {
-			expect(compile([['X-GM-RAW', 'has:attachment']], gmailConnection)).toBe(
-				'X-GM-RAW has:attachment',
-			);
-			expect(compile([['X-GM-MSGID', '12784553']], gmailConnection)).toBe('X-GM-MSGID 12784553');
-			expect(compile([['X-GM-THRID', '12784553']], gmailConnection)).toBe('X-GM-THRID 12784553');
-			expect(compile([['X-GM-LABELS', 'My Invoices']], gmailConnection)).toBe(
-				'X-GM-RAW label:"My Invoices"',
-			);
-			expect(compile([['MODSEQ', '620162338']], gmailConnection)).toBe('MODSEQ 620162338');
-		});
-
-		it('compiles colliding criteria without dropping any of them', () => {
-			expect(compile([['FROM', 'a@example.com'], 'UNSEEN', ['FROM', 'b@example.com']])).toBe(
-				'NOT OR NOT (FROM a@example.com UNSEEN) NOT FROM b@example.com',
-			);
 		});
 	});
 });

@@ -1,11 +1,9 @@
 import { EventEmitter } from 'events';
-import type { ImapFlow, ListResponse, MailboxObject } from 'imapflow';
+import { ImapFlow, type ListResponse, type MailboxObject, type SearchObject } from 'imapflow';
 
 import { ConnectionLostError } from './errors';
-import { toFetchQuery, toMessageBodyParts } from './fetch';
-import { PartData } from './part-data';
-import { toSearchObject, type SearchCriteria } from './search-criteria';
-import type { FetchOptions, ImapSimpleOptions, Message, MessagePart } from './types';
+import { toFetchQuery, toMessage, toMessageParts, type MessagePart } from './message';
+import type { Attachment, FetchOptions, ImapSimpleOptions, Message } from './types';
 
 const LOGOUT_GRACE_PERIOD = 2000;
 
@@ -13,8 +11,30 @@ const LOGOUT_GRACE_PERIOD = 2000;
 const DOWNLOAD_CHUNK_SIZE = 1024 * 1024;
 
 export class ImapSimple extends EventEmitter {
+	static async connect(options: ImapSimpleOptions): Promise<ImapSimple> {
+		const { imap } = options;
+
+		const client = new ImapFlow({
+			host: imap.host,
+			port: imap.port,
+			secure: imap.tls ?? false,
+			tls: imap.tlsOptions,
+			auth: { user: imap.user, pass: imap.password },
+			maxIdleTime: imap.idleInterval,
+			socketTimeout: options.inactivityTimeout,
+			connectionTimeout: imap.authTimeout,
+			greetingTimeout: imap.authTimeout,
+			logger: false,
+		});
+
+		await client.connect();
+
+		return new ImapSimple(client, options);
+	}
+
 	private readonly onMail: ImapSimpleOptions['onMail'];
 
+	/** Takes an already connected client; `connect` is how callers get one. */
 	constructor(
 		private readonly client: ImapFlow,
 		options: Pick<ImapSimpleOptions, 'onMail' | 'onUpdate'> = {},
@@ -57,14 +77,13 @@ export class ImapSimple extends EventEmitter {
 		return result;
 	}
 
-	/** A `HEADER` part's body comes back parsed into an object, the rest as sent. */
 	async search(
-		searchCriteria: SearchCriteria[],
+		criteria: SearchObject,
 		fetchOptions: FetchOptions,
 		/** Fetch at most this many of the oldest matches. */
 		limit?: number,
 	): Promise<Message[]> {
-		const found = await this.client.search(toSearchObject(searchCriteria), { uid: true });
+		const found = await this.client.search(criteria, { uid: true });
 		const uids = this.assertRan(Array.isArray(found) ? found : undefined, 'SEARCH');
 		if (uids.length === 0) return [];
 
@@ -72,19 +91,10 @@ export class ImapSimple extends EventEmitter {
 		const wanted = limit && limit > 0 ? uids.slice(0, limit) : uids;
 		const messages: Message[] = [];
 
-		for await (const message of this.client.fetch(wanted, toFetchQuery(fetchOptions), {
+		for await (const fetched of this.client.fetch(wanted, toFetchQuery(fetchOptions), {
 			uid: true,
 		})) {
-			messages.push({
-				attributes: {
-					uid: message.uid,
-					flags: [...(message.flags ?? [])],
-					date: message.internalDate ? new Date(message.internalDate) : undefined,
-					size: message.size,
-					struct: message.bodyStructure,
-				},
-				parts: toMessageBodyParts(message, fetchOptions),
-			});
+			messages.push(toMessage(fetched));
 		}
 
 		// `fetch` yields nothing at all when the mailbox went away under it, which
@@ -94,8 +104,38 @@ export class ImapSimple extends EventEmitter {
 		return messages;
 	}
 
-	async getPartData(message: Message, part: MessagePart): Promise<PartData> {
-		const downloaded = await this.client.download(String(message.attributes.uid), part.partID, {
+	/** The first `text/<subtype>` part, or `''` when the message has none the server will hand over. */
+	async downloadText(message: Message, subtype: string): Promise<string> {
+		const wanted = subtype.toLowerCase();
+		const part = this.partsOf(message).find((p) => p.type === 'text' && p.subtype === wanted);
+		if (!part) return '';
+
+		try {
+			return (await this.download(message, part)).toString('utf8');
+		} catch {
+			// one unreadable part must not cost the caller the rest of the batch
+			return '';
+		}
+	}
+
+	async downloadAttachments(message: Message): Promise<Attachment[]> {
+		const parts = this.partsOf(message).filter((p) => p.disposition?.type === 'attachment');
+
+		return await Promise.all(
+			parts.map(async (part) => ({
+				filename: part.disposition?.params?.filename,
+				content: await this.download(message, part),
+			})),
+		);
+	}
+
+	private partsOf(message: Message): MessagePart[] {
+		return message.bodyStructure ? toMessageParts(message.bodyStructure) : [];
+	}
+
+	/** imapflow decodes the transfer-encoding and charset as it streams. */
+	private async download(message: Message, part: MessagePart): Promise<Buffer> {
+		const downloaded = await this.client.download(String(message.uid), part.partID, {
 			uid: true,
 			chunkSize: DOWNLOAD_CHUNK_SIZE,
 		});
@@ -107,7 +147,7 @@ export class ImapSimple extends EventEmitter {
 			chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
 		}
 
-		return new PartData(Buffer.concat(chunks));
+		return Buffer.concat(chunks);
 	}
 
 	async addFlags(uids: number[], flags: string | string[]): Promise<void> {
