@@ -1,4 +1,7 @@
 import { partitionValidationIssues, type IssueSeverity } from '@n8n/workflow-sdk';
+import type { WorkflowGroupViolation } from 'n8n-workflow';
+
+export const NODE_GROUP_DROPPED_CODE = 'NODE_GROUP_DROPPED';
 
 export interface ValidationWarning {
 	code: string;
@@ -35,4 +38,12 @@ export function partitionWarnings(warnings: ValidationWarning[]): {
 	// Instance AI host detectors). CLI validate and this save gate share
 	// {@link partitionValidationIssues}.
 	return partitionValidationIssues(warnings);
+}
+
+export function nodeGroupDroppedWarning(violation: WorkflowGroupViolation): ValidationWarning {
+	return {
+		code: NODE_GROUP_DROPPED_CODE,
+		severity: 'informational',
+		message: `Node group "${violation.groupName}" was removed from the saved workflow: ${violation.message}`,
+	};
 }
