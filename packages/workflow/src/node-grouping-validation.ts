@@ -13,6 +13,7 @@ import {
 	type INodeInputConfiguration,
 	type INodeOutputConfiguration,
 	type INodeTypeDescription,
+	type INodeTypes,
 	type IWorkflowGroup,
 	type NodeConnectionType,
 } from './interfaces';
@@ -207,6 +208,23 @@ export type WorkflowGroupsValidationResult =
 	| { valid: true }
 	| { valid: false; violations: [WorkflowGroupViolation, ...WorkflowGroupViolation[]] };
 
+export type GetNodeTypeForGrouping = (node: INode) => INodeTypeDescription | null;
+
+/**
+ * Builds the `getNodeType` callback that the grouping validator needs to resolve
+ * a node to its type description. Returns `null` for unknown node types so
+ * validation degrades gracefully rather than throwing.
+ */
+export function makeGetNodeTypeForGrouping(nodeTypes: INodeTypes): GetNodeTypeForGrouping {
+	return (node: INode) => {
+		try {
+			return nodeTypes.getByNameAndVersion(node.type, node.typeVersion).description;
+		} catch {
+			return null;
+		}
+	};
+}
+
 /**
  * Validates a workflow's `nodeGroups` without throwing, collecting all violations.
  * Single source of truth for group rules: persistence (CLI save path) rejects with
@@ -326,6 +344,53 @@ export function validateWorkflowGroups<TNode extends INode>({
 	const [firstViolation, ...restViolations] = violations;
 	if (!firstViolation) return { valid: true };
 	return { valid: false, violations: [firstViolation, ...restViolations] };
+}
+
+/**
+ * Non-fatal twin of `validateWorkflowGroups`: drops every offending group instead
+ * of throwing, returning the first violation for each group it dropped.
+ * Mutates `nodeGroups`.
+ *
+ * `shouldDrop` filters which violating groups are removed, letting a caller
+ * drop the groups it can blame first and re-check the rest afterwards.
+ */
+export function dropInvalidWorkflowGroups<TNode extends INode>(
+	workflow: { nodes: TNode[]; nodeGroups?: IWorkflowGroup[]; connections?: IConnections },
+	getNodeType: GetNodeTypeForGrouping | null,
+	shouldDrop: (violation: WorkflowGroupViolation) => boolean = () => true,
+): WorkflowGroupViolation[] {
+	if (!workflow.nodeGroups?.length) {
+		return [];
+	}
+
+	const result = validateWorkflowGroups({
+		nodes: workflow.nodes,
+		connectionsBySourceNode: workflow.connections,
+		nodeGroups: workflow.nodeGroups,
+		getNodeType,
+	});
+
+	if (result.valid) {
+		return [];
+	}
+
+	const droppedByGroupId = new Map<string, WorkflowGroupViolation>();
+	for (const violation of result.violations) {
+		if (!shouldDrop(violation)) continue;
+		if (!droppedByGroupId.has(violation.groupId)) {
+			droppedByGroupId.set(violation.groupId, violation);
+		}
+	}
+
+	const dropped = [...droppedByGroupId.values()];
+	if (dropped.length === 0) {
+		return [];
+	}
+
+	const droppedGroupIds = new Set(dropped.map((violation) => violation.groupId));
+	workflow.nodeGroups = workflow.nodeGroups.filter((group) => !droppedGroupIds.has(group.id));
+
+	return dropped;
 }
 
 /**
