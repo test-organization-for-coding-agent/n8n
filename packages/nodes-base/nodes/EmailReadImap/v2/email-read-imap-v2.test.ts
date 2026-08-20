@@ -1,5 +1,12 @@
 import { EventEmitter } from 'events';
-import type { IDataObject, INode, INodeTypeBaseDescription, ITriggerFunctions } from 'n8n-workflow';
+import type {
+	ICredentialsDecrypted,
+	ICredentialTestFunctions,
+	IDataObject,
+	INode,
+	INodeTypeBaseDescription,
+	ITriggerFunctions,
+} from 'n8n-workflow';
 import { NodeOperationError } from 'n8n-workflow';
 import type { Mock } from 'vitest';
 import { mock } from 'vitest-mock-extended';
@@ -22,6 +29,7 @@ const createConnection = () =>
 	Object.assign(new EventEmitter(), {
 		openBox: vi.fn().mockResolvedValue({}),
 		end: vi.fn(),
+		list: vi.fn().mockResolvedValue([]),
 		search: vi.fn().mockResolvedValue([]),
 		downloadText: vi.fn(),
 		downloadAttachments: vi.fn(),
@@ -160,6 +168,43 @@ describe('EmailReadImapV2', () => {
 		});
 	});
 
+	describe('overlapping arrivals', () => {
+		it('runs one fetch at a time', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+
+			let active = 0;
+			let peak = 0;
+			fetched.mockImplementation(async () => {
+				peak = Math.max(peak, ++active);
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				active--;
+			});
+
+			await startTrigger({});
+			connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+			connection.emit('exists', { path: 'INBOX', count: 3, prevCount: 2 });
+			await vi.advanceTimersByTimeAsync(500);
+
+			expect(fetched).toHaveBeenCalledTimes(2);
+			expect(peak).toBe(1);
+		});
+
+		it('keeps fetching after one arrival fails', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			fetched.mockRejectedValueOnce(new Error('NO [SERVERBUG]')).mockResolvedValue(undefined);
+
+			await startTrigger({});
+			connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+			await vi.advanceTimersByTimeAsync(100);
+			connection.emit('exists', { path: 'INBOX', count: 3, prevCount: 2 });
+			await vi.advanceTimersByTimeAsync(100);
+
+			expect(fetched).toHaveBeenCalledTimes(2);
+		});
+	});
+
 	describe('search criteria', () => {
 		it('does not accumulate UID filters across arrivals', async () => {
 			const criteriaPerFetch: unknown[][] = [];
@@ -267,17 +312,52 @@ describe('EmailReadImapV2', () => {
 			);
 		});
 
-		it('still reports an unexpected close while a reconnect is stuck', async () => {
+		it('reports a stuck reconnect once, and stays quiet about the connection it discarded', async () => {
 			const dead = createConnection();
 			connectMock.mockResolvedValueOnce(dead).mockImplementation(neverSettles);
 
 			await startTrigger();
 			await vi.advanceTimersByTimeAsync(RECONNECT_INTERVAL_MS + 60_000);
 
+			expect(triggerFunctions.emitError).toHaveBeenCalledTimes(1);
+			expect(triggerFunctions.emitError).toHaveBeenCalledWith(
+				expect.objectContaining({ message: 'Reconnecting to the IMAP server timed out' }),
+			);
+
+			// The node tore this one down itself, so its close is expected rather than a failure
 			dead.emit('close', false);
 			await vi.advanceTimersByTimeAsync(60_000);
 
-			expect(triggerFunctions.emitError).toHaveBeenCalled();
+			expect(triggerFunctions.emitError).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	describe('credential test', () => {
+		const runCredentialTest = async (connection: MockConnection) => {
+			connectMock.mockResolvedValue(connection);
+
+			return await new EmailReadImapV2(
+				baseDescription,
+			).methods.credentialTest.imapConnectionTest.call(mock<ICredentialTestFunctions>(), {
+				data: credentials,
+			} as unknown as ICredentialsDecrypted);
+		};
+
+		// An abandoned connection reports its own socket timeout minutes later, long
+		// after the test has returned its verdict.
+		it('ends the connection it opened', async () => {
+			const connection = createConnection();
+
+			expect(await runCredentialTest(connection)).toMatchObject({ status: 'OK' });
+			expect(connection.end).toHaveBeenCalled();
+		});
+
+		it('ends the connection even when the command fails', async () => {
+			const connection = createConnection();
+			connection.list.mockRejectedValue(new Error('NO permission denied'));
+
+			expect(await runCredentialTest(connection)).toMatchObject({ status: 'Error' });
+			expect(connection.end).toHaveBeenCalled();
 		});
 	});
 

@@ -23,6 +23,7 @@ export interface Attachment {
 	partID: string;
 	/** MIME-decoded, and falling back to the Content-Type name when the disposition carries none. */
 	filename?: string;
+	contentType?: string;
 	/** Transfer-encoding already decoded. */
 	content: Buffer;
 }
@@ -40,7 +41,9 @@ export class ImapSimple extends EventEmitter {
 	constructor(private readonly client: ImapFlow) {
 		super();
 
-		this.client.on('error', (error: Error) => this.emit('error', error));
+		this.client.on('error', (error: Error) => {
+			if (this.listenerCount('error') > 0) this.emit('error', error);
+		});
 		this.client.on('close', () => this.emit('close'));
 		this.client.on('exists', (data) => this.emit('exists', data));
 		this.client.on('flags', (data) => this.emit('flags', data));
@@ -97,17 +100,27 @@ export class ImapSimple extends EventEmitter {
 		if (!partID) return '';
 
 		try {
-			return (await this.downloadPart(message.uid, partID)).toString('utf8');
-		} catch {
-			// one unreadable part must not cost the caller the rest of the batch
+			return (await this.downloadPart(message.uid, partID)).content.toString('utf8');
+		} catch (error) {
+			if (error instanceof ConnectionLostError) throw error;
+			if (!this.client.usable) throw new ConnectionLostError();
 			return '';
 		}
 	}
 
 	/** In canonical part-number order. */
 	async downloadAttachments(message: FetchMessageObject): Promise<Attachment[]> {
-		const partIDs = message.bodyStructure ? attachmentPartIDs(message.bodyStructure) : [];
-		if (partIDs.length === 0) return [];
+		const structure = message.bodyStructure;
+		const partIDs = structure ? attachmentPartIDs(structure) : [];
+		if (!structure || partIDs.length === 0) return [];
+
+		// A message that is itself the attachment has no part number of its own, so `partIDOf`
+		// supplied one. Only `download` resolves that to TEXT; `downloadMany` would ask for
+		// BODY[1] and can come back empty, aborting the batch instead of yielding the attachment.
+		if (partIDs.length === 1 && structure.part === undefined) {
+			const partID = partIDs[0];
+			return [{ partID, ...(await this.downloadPart(message.uid, partID)) }];
+		}
 
 		const downloaded = await this.client.downloadMany(String(message.uid), partIDs, { uid: true });
 
@@ -116,6 +129,7 @@ export class ImapSimple extends EventEmitter {
 			return {
 				partID,
 				filename: part?.meta?.filename,
+				contentType: part?.meta?.contentType,
 				content: this.assertRan(part?.content, 'FETCH'),
 			};
 		});
@@ -126,7 +140,10 @@ export class ImapSimple extends EventEmitter {
 	 * charset to UTF-8, resolves `format=flowed`, and knows a single-part message answers on
 	 * TEXT rather than on part 1. imapflow decodes the transfer-encoding as it streams.
 	 */
-	private async downloadPart(uid: number, partID: string): Promise<Buffer> {
+	private async downloadPart(
+		uid: number,
+		partID: string,
+	): Promise<{ content: Buffer; filename?: string; contentType?: string }> {
 		const downloaded = await this.client.download(String(uid), partID, {
 			uid: true,
 			chunkSize: DOWNLOAD_CHUNK_SIZE,
@@ -139,7 +156,11 @@ export class ImapSimple extends EventEmitter {
 			chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
 		}
 
-		return Buffer.concat(chunks);
+		return {
+			content: Buffer.concat(chunks),
+			filename: downloaded?.meta?.filename,
+			contentType: downloaded?.meta?.contentType,
+		};
 	}
 
 	async addFlags(uids: number[], flags: string[]): Promise<void> {

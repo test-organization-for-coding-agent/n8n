@@ -35,6 +35,7 @@ export function toImapFlowOptions(
 		host,
 		port: credentials.port,
 		secure: credentials.secure,
+		doSTARTTLS: false,
 		auth: { user: credentials.user, pass: credentials.password },
 		connectionTimeout: AUTH_TIMEOUT,
 		greetingTimeout: AUTH_TIMEOUT,

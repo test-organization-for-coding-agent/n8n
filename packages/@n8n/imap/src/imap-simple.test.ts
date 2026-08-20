@@ -168,6 +168,25 @@ describe('downloadText', () => {
 
 		expect(await connection.downloadText(aMessage(42, alternative), 'plain')).toBe('');
 	});
+
+	it('throws ConnectionLostError when the connection died under the download', async () => {
+		const { client, connection } = setup();
+		client.download.mockRejectedValue(new Error('socket hang up'));
+		client.usable = false;
+
+		await expect(connection.downloadText(aMessage(42, alternative), 'plain')).rejects.toThrow(
+			ConnectionLostError,
+		);
+	});
+
+	it('propagates a ConnectionLostError raised by the download itself', async () => {
+		const { client, connection } = setup();
+		client.download.mockRejectedValue(new ConnectionLostError());
+
+		await expect(connection.downloadText(aMessage(42, alternative), 'plain')).rejects.toThrow(
+			ConnectionLostError,
+		);
+	});
 });
 
 describe('downloadAttachments', () => {
@@ -188,7 +207,10 @@ describe('downloadAttachments', () => {
 	it('fetches every attachment part at once, with the filename the server reported', async () => {
 		const { client, connection } = setup();
 		client.downloadMany.mockResolvedValue({
-			'2': { meta: { filename: 'invoice.pdf' }, content: Buffer.from('pdf bytes') },
+			'2': {
+				meta: { filename: 'invoice.pdf', contentType: 'application/pdf' },
+				content: Buffer.from('pdf bytes'),
+			},
 			'3': { meta: {}, content: Buffer.from('png bytes') },
 		});
 
@@ -196,8 +218,45 @@ describe('downloadAttachments', () => {
 
 		expect(client.downloadMany).toHaveBeenCalledWith('42', ['2', '3'], { uid: true });
 		expect(attachments).toEqual([
-			{ partID: '2', filename: 'invoice.pdf', content: Buffer.from('pdf bytes') },
-			{ partID: '3', filename: undefined, content: Buffer.from('png bytes') },
+			{
+				partID: '2',
+				filename: 'invoice.pdf',
+				contentType: 'application/pdf',
+				content: Buffer.from('pdf bytes'),
+			},
+			{
+				partID: '3',
+				filename: undefined,
+				contentType: undefined,
+				content: Buffer.from('png bytes'),
+			},
+		]);
+	});
+
+	// downloadMany would ask for BODY[1], which a server may answer with NIL - aborting the
+	// whole batch before the UID watermark advances, so the message is retried forever.
+	it('routes a message that is itself the attachment through download', async () => {
+		const { client, connection } = setup();
+		const bareAttachment = {
+			type: 'application/pdf',
+			disposition: 'attachment',
+		} as MessageStructureObject;
+		client.download.mockResolvedValue({
+			meta: { filename: 'scan.pdf', contentType: 'application/pdf' },
+			content: yielding(Buffer.from('pdf bytes')),
+		});
+
+		const attachments = await connection.downloadAttachments(aMessage(42, bareAttachment));
+
+		expect(client.downloadMany).not.toHaveBeenCalled();
+		expect(client.download).toHaveBeenCalledWith('42', '1', expect.objectContaining({ uid: true }));
+		expect(attachments).toEqual([
+			{
+				partID: '1',
+				filename: 'scan.pdf',
+				contentType: 'application/pdf',
+				content: Buffer.from('pdf bytes'),
+			},
 		]);
 	});
 
@@ -334,6 +393,14 @@ describe('events', () => {
 		client.emit('error', new Error('boom'));
 
 		expect(listener).toHaveBeenCalled();
+	});
+
+	// A bare re-emit on an emitter with no listener throws ERR_UNHANDLED_ERROR, which for a
+	// credential test surfaced as an uncaughtException minutes after the test had returned.
+	it('drops an error nobody is listening for instead of throwing', () => {
+		const { client } = setup();
+
+		expect(() => client.emit('error', new Error('boom'))).not.toThrow();
 	});
 
 	it('forwards close', () => {

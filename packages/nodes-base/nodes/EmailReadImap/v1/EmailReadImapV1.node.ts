@@ -100,8 +100,8 @@ function itemBuilderFor(
 				const attachments = await imapConnection.downloadAttachments(message);
 				const binaries = await Promise.all(
 					attachments.map(
-						async ({ content, filename }) =>
-							await this.helpers.prepareBinaryData(content, filename),
+						async ({ content, filename, contentType }) =>
+							await this.helpers.prepareBinaryData(content, filename, contentType),
 					),
 				);
 
@@ -323,15 +323,18 @@ export class EmailReadImapV1 implements INodeType {
 				credential: ICredentialsDecrypted,
 			): Promise<INodeCredentialTestResult> {
 				const credentials = credential.data as ICredentialDataDecryptedObject;
+				let connection: ImapSimple | undefined;
 				try {
 					const config = toImapFlowOptions(toImapCredentials(credentials));
-					const connection = await ImapSimple.connect(config);
+					connection = await ImapSimple.connect(config);
 					await connection.list();
 				} catch (error) {
 					return {
 						status: 'Error',
 						message: error.message,
 					};
+				} finally {
+					connection?.end();
 				}
 				return {
 					status: 'OK',
@@ -352,6 +355,9 @@ export class EmailReadImapV1 implements INodeType {
 		this.logger.debug('Loaded static data for node "EmailReadImap"', { staticData });
 
 		let connection: ImapSimple;
+		let closeFunctionWasCalled = false;
+		/** Connections the node itself threw away; their `close` is expected, not a failure. */
+		const discardedConnections = new WeakSet<ImapSimple>();
 
 		// Returns all the new unseen messages
 		const getNewEmails = async (
@@ -398,87 +404,128 @@ export class EmailReadImapV1 implements INodeType {
 			if (exists > 0) conn.emit('exists', { path: mailbox, count: exists, prevCount: 0 });
 		};
 
-		const establishConnection = async (): Promise<ImapSimple> => {
-			let searchCriteria: SearchCriteria[] = ['UNSEEN'];
-			if (options.customEmailConfig !== undefined) {
-				try {
-					searchCriteria = JSON.parse(options.customEmailConfig as string) as SearchCriteria[];
-				} catch (error) {
-					throw new NodeOperationError(this.getNode(), 'Custom email config is not valid JSON.');
-				}
+		let searchCriteria: SearchCriteria[] = ['UNSEEN'];
+		if (options.customEmailConfig !== undefined) {
+			try {
+				searchCriteria = JSON.parse(options.customEmailConfig as string) as SearchCriteria[];
+			} catch (error) {
+				throw new NodeOperationError(this.getNode(), 'Custom email config is not valid JSON.');
+			}
+		}
+
+		const fetchNewEmails = async (conn: ImapSimple) => {
+			const currentSearchCriteria = [...searchCriteria];
+
+			if (staticData.lastMessageUid !== undefined) {
+				currentSearchCriteria.push(['UID', `${staticData.lastMessageUid as number}:*`]);
+				/**
+				 * A short explanation about UIDs and how they work
+				 * can be found here: https://dev.to/kehers/imap-new-messages-since-last-check-44gm
+				 * TL;DR:
+				 * - You cannot filter using ['UID', 'CURRENT ID + 1:*'] because IMAP
+				 * won't return correct results if current id + 1 does not yet exist.
+				 * - UIDs can change but this is not being treated here.
+				 * If the mailbox is recreated (lets say you remove all emails, remove
+				 * the mail box and create another with same name, UIDs will change)
+				 * - You can check if UIDs changed in the above example
+				 * by checking UIDValidity.
+				 */
+				this.logger.debug('Querying for new messages on node "EmailReadImap"', {
+					searchCriteria: currentSearchCriteria,
+				});
 			}
 
-			const fetchNewEmails = async () => {
-				if (connection) {
-					if (staticData.lastMessageUid !== undefined) {
-						searchCriteria.push(['UID', `${staticData.lastMessageUid as number}:*`]);
-						/**
-						 * A short explanation about UIDs and how they work
-						 * can be found here: https://dev.to/kehers/imap-new-messages-since-last-check-44gm
-						 * TL;DR:
-						 * - You cannot filter using ['UID', 'CURRENT ID + 1:*'] because IMAP
-						 * won't return correct results if current id + 1 does not yet exist.
-						 * - UIDs can change but this is not being treated here.
-						 * If the mailbox is recreated (lets say you remove all emails, remove
-						 * the mail box and create another with same name, UIDs will change)
-						 * - You can check if UIDs changed in the above example
-						 * by checking UIDValidity.
-						 */
-						this.logger.debug('Querying for new messages on node "EmailReadImap"', {
-							searchCriteria,
-						});
-					}
-
-					try {
-						const returnData = await getNewEmails(connection, searchCriteria);
-						if (returnData.length) {
-							this.emit([returnData]);
-						}
-					} catch (error) {
-						this.logger.error('Email Read Imap node encountered an error fetching new emails', {
-							error,
-						});
-						// Wait with resolving till the returnedPromise got resolved, else n8n will be unhappy
-						// if it receives an error before the workflow got activated
-						await returnedPromise.promise.then(() => {
-							this.emitError(error as Error);
-						});
-					}
+			try {
+				const returnData = await getNewEmails(conn, currentSearchCriteria);
+				if (returnData.length) {
+					this.emit([returnData]);
 				}
-			};
+			} catch (error) {
+				this.logger.error('Email Read Imap node encountered an error fetching new emails', {
+					error,
+				});
+				if (discardedConnections.has(conn)) return;
+				// Wait with resolving till the returnedPromise got resolved, else n8n will be unhappy
+				// if it receives an error before the workflow got activated
+				await returnedPromise.promise.then(() => {
+					this.emitError(error as Error);
+				});
+			}
+		};
 
+		let inFlight: Promise<void> = Promise.resolve();
+
+		const queueFetch = (conn: ImapSimple) => {
+			const done = inFlight.then(async () => await fetchNewEmails(conn));
+			inFlight = done.catch(() => {});
+			void done.catch((error: Error) => conn.emit('error', error));
+		};
+
+		const establishConnection = async (): Promise<ImapSimple> => {
 			const config = toImapFlowOptions(
 				toImapCredentials(credentials, options.allowUnauthorizedCerts === true),
 				{ maxIdleTime: IDLE_INTERVAL, socketTimeout: INACTIVITY_TIMEOUT },
 			);
 
-			return await ImapSimple.connect(config).then(async (conn) => {
+			return await ImapSimple.connect(config).then((conn) => {
+				let errorReported = false;
+
 				conn.on('exists', ({ count, prevCount }) => {
-					if (count > prevCount) {
-						void fetchNewEmails().catch((error: Error) => conn.emit('error', error));
-					}
+					if (count > prevCount) queueFetch(conn);
 				});
+
+				conn.on('close', () => {
+					if (closeFunctionWasCalled) {
+						this.logger.debug('Email Read Imap: Shutting down workflow - connected closed');
+					} else if (discardedConnections.has(conn)) {
+						this.logger.debug('Email Read Imap: Connected closed for forced reconnecting');
+					} else if (!errorReported) {
+						this.logger.error('Email Read Imap: Connected closed unexpectedly');
+						this.emitError(
+							new NodeOperationError(this.getNode(), 'IMAP connection closed unexpectedly', {
+								description:
+									'The IMAP server closed the connection without reporting an error, usually because the server (or a proxy/firewall) periodically closes long-lived connections, or was temporarily unavailable. n8n will automatically retry reactivating the workflow.',
+							}),
+						);
+					}
+					conn.removeAllListeners();
+				});
+
 				conn.on('error', async (error) => {
+					errorReported = true;
 					const errorCode = codeOf(error);
 					if (['ECONNRESET', 'EPIPE'].includes(errorCode)) {
 						this.logger.debug(`IMAP connection was reset (${errorCode}) - reconnecting.`, {
 							error,
 						});
 						try {
-							connection = await establishConnection();
-							await openMailbox(connection);
+							await replaceConnection();
 							return;
 						} catch (e) {
 							this.logger.error('IMAP reconnect did fail', { error: e });
-							// If something goes wrong we want to run emitError
 						}
 					} else {
 						this.logger.error('Email Read Imap node encountered a connection error', { error });
-						this.emitError(error);
 					}
+					this.emitError(error);
 				});
 				return conn;
 			});
+		};
+
+		const disconnect = (target: ImapSimple) => {
+			discardedConnections.add(target);
+			try {
+				target.end();
+			} catch (error) {
+				this.logger.warn('Email Read Imap: Could not end the connection cleanly', { error });
+			}
+		};
+
+		const replaceConnection = async () => {
+			disconnect(connection);
+			connection = await establishConnection();
+			await openMailbox(connection);
 		};
 
 		connection = await establishConnection();
@@ -489,22 +536,24 @@ export class EmailReadImapV1 implements INodeType {
 
 		if (options.forceReconnect !== undefined) {
 			reconnectionInterval = setInterval(
-				async () => {
+				() => {
 					this.logger.debug('Forcing reconnection of IMAP node.');
-					connection.end();
-					connection = await establishConnection();
-					await openMailbox(connection);
+					void replaceConnection().catch((error: unknown) => {
+						this.logger.error('Email Read Imap: Forced reconnect failed', { error });
+						this.emitError(error instanceof Error ? error : new Error(String(error)));
+					});
 				},
 				(options.forceReconnect as number) * 1000 * 60,
 			);
 		}
 
-		async function closeFunction() {
+		const closeFunction = async () => {
+			closeFunctionWasCalled = true;
 			if (reconnectionInterval) {
 				clearInterval(reconnectionInterval);
 			}
-			connection.end();
-		}
+			disconnect(connection);
+		};
 
 		// Resolve returned-promise so that waiting errors can be emitted
 		returnedPromise.resolve();

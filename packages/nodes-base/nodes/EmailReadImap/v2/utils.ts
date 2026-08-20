@@ -184,8 +184,8 @@ function itemBuilderFor(
 				const attachments = await imapConnection.downloadAttachments(message);
 				const binaries = await Promise.all(
 					attachments.map(
-						async ({ content, filename }) =>
-							await this.helpers.prepareBinaryData(content, filename),
+						async ({ content, filename, contentType }) =>
+							await this.helpers.prepareBinaryData(content, filename, contentType),
 					),
 				);
 

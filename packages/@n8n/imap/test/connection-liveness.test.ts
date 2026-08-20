@@ -140,6 +140,23 @@ describe('unresponsive IMAP connection', () => {
 
 		await expect(connection.openBox('INBOX')).rejects.toThrow();
 	});
+
+	it('leaves no unhandled error behind for a caller that never listens', async () => {
+		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
+		await connection.list();
+
+		let uncaught: Error | undefined;
+		const record = (error: Error) => (uncaught = error);
+		process.once('uncaughtException', record);
+
+		fake.server.silent = true;
+		await new Promise((resolve) => setTimeout(resolve, DETECTION_WINDOW + 500));
+
+		process.removeListener('uncaughtException', record);
+		connection.end();
+
+		expect(uncaught).toBeUndefined();
+	});
 });
 
 // TLS is the transport n8n actually runs on, and the one whose sockets are

@@ -1,14 +1,17 @@
 /* eslint-disable @typescript-eslint/naming-convention -- keys are wire header names */
 import { ImapSimple } from '@n8n/imap';
+import { EventEmitter } from 'events';
 import type {
 	IBinaryData,
+	ICredentialsDecrypted,
+	ICredentialTestFunctions,
 	IDataObject,
 	INode,
 	INodeTypeBaseDescription,
 	ITriggerFunctions,
 } from 'n8n-workflow';
 import type { Readable } from 'stream';
-import { mockDeep } from 'vitest-mock-extended';
+import { mock, mockDeep } from 'vitest-mock-extended';
 
 import type { ICredentialsDataImap } from '@credentials/Imap.credentials';
 
@@ -129,9 +132,9 @@ describe('EmailReadImapV1 output', () => {
 			});
 
 			expect(emitted[0].binary).toStrictEqual({
-				attachment_0: { data: 'invoice', fileName: 'invoice.pdf', mimeType: undefined },
-				attachment_1: { data: 'png', fileName: 'résumé.png', mimeType: undefined },
-				attachment_2: { data: 'notes', fileName: 'notes-café.txt', mimeType: undefined },
+				attachment_0: { data: 'invoice', fileName: 'invoice.pdf', mimeType: 'application/pdf' },
+				attachment_1: { data: 'png', fileName: 'résumé.png', mimeType: 'image/png' },
+				attachment_2: { data: 'notes', fileName: 'notes-café.txt', mimeType: 'text/plain' },
 			});
 		});
 	});

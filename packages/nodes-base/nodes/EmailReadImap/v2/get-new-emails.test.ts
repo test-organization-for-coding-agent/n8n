@@ -110,9 +110,9 @@ describe('getNewEmails output', () => {
 				textPlain: 'Plain body 103\r\n',
 			});
 			expect(emitted[0].binary).toStrictEqual({
-				attachment_0: { data: 'invoice', fileName: 'invoice.pdf', mimeType: undefined },
-				attachment_1: { data: 'png', fileName: 'résumé.png', mimeType: undefined },
-				attachment_2: { data: 'notes', fileName: 'notes-café.txt', mimeType: undefined },
+				attachment_0: { data: 'invoice', fileName: 'invoice.pdf', mimeType: 'application/pdf' },
+				attachment_1: { data: 'png', fileName: 'résumé.png', mimeType: 'image/png' },
+				attachment_2: { data: 'notes', fileName: 'notes-café.txt', mimeType: 'text/plain' },
 			});
 		});
 

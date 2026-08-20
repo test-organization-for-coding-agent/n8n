@@ -13,6 +13,7 @@ export interface Fixture {
 	parts: Record<string, string>;
 	/** What imapflow reports for each attachment part: MIME-decoded, disposition or Content-Type. */
 	partFilenames?: Record<string, string>;
+	partContentTypes?: Record<string, string>;
 }
 
 interface FetchQuery {
@@ -203,6 +204,7 @@ export const WITH_ATTACHMENTS: Fixture = {
 		'4': 'notes',
 	},
 	partFilenames: { '2': 'invoice.pdf', '3': 'résumé.png', '4': 'notes-café.txt' },
+	partContentTypes: { '2': 'application/pdf', '3': 'image/png', '4': 'text/plain' },
 };
 
 const headerBlockOf = (fixture: Fixture) => `${fixture.source.split('\r\n\r\n')[0]}\r\n\r\n`;
@@ -257,7 +259,10 @@ export class FakeImapFlow extends EventEmitter {
 			parts.map((part) => [
 				part,
 				{
-					meta: { filename: message?.partFilenames?.[part] },
+					meta: {
+						filename: message?.partFilenames?.[part],
+						contentType: message?.partContentTypes?.[part],
+					},
 					content: Buffer.from(message?.parts[part] ?? ''),
 				},
 			]),
