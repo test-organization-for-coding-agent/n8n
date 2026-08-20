@@ -1,9 +1,10 @@
+/* eslint-disable @typescript-eslint/naming-convention -- keys are IMAP search keys and header names */
 import type { SearchObject } from '@n8n/imap';
 
 import { toSearchObject } from './search-criteria';
 
 describe('toSearchObject', () => {
-	describe('flag atoms', () => {
+	describe('flag keys', () => {
 		test.each<[string, SearchObject]>([
 			['ALL', { all: true }],
 			['ANSWERED', { answered: true }],
@@ -19,17 +20,17 @@ describe('toSearchObject', () => {
 			['UNDRAFT', { draft: false }],
 			['UNFLAGGED', { flagged: false }],
 			['UNSEEN', { seen: false }],
-		])('maps %s', (atom, expected) => {
-			expect(toSearchObject([atom])).toEqual(expected);
+		])('maps %s', (key, expected) => {
+			expect(toSearchObject([key])).toEqual(expected);
 		});
 
-		it('matches atoms case-insensitively', () => {
+		it('matches keys case-insensitively', () => {
 			expect(toSearchObject(['unseen'])).toEqual({ seen: false });
 			expect(toSearchObject([['UnSeEn']])).toEqual({ seen: false });
 		});
 	});
 
-	describe('string atoms', () => {
+	describe('string keys', () => {
 		test.each<[string, SearchObject]>([
 			['BCC', { bcc: 'a@example.com' }],
 			['BODY', { body: 'a@example.com' }],
@@ -38,8 +39,8 @@ describe('toSearchObject', () => {
 			['SUBJECT', { subject: 'a@example.com' }],
 			['TEXT', { text: 'a@example.com' }],
 			['TO', { to: 'a@example.com' }],
-		])('maps %s', (atom, expected) => {
-			expect(toSearchObject([[atom, 'a@example.com']])).toEqual(expected);
+		])('maps %s', (key, expected) => {
+			expect(toSearchObject([[key, 'a@example.com']])).toEqual(expected);
 		});
 
 		it('throws when the argument count is wrong', () => {
@@ -52,7 +53,7 @@ describe('toSearchObject', () => {
 		});
 	});
 
-	describe('date atoms', () => {
+	describe('date keys', () => {
 		test.each<[string, SearchObject]>([
 			['BEFORE', { before: '2026-08-19' }],
 			['ON', { on: '2026-08-19' }],
@@ -60,8 +61,8 @@ describe('toSearchObject', () => {
 			['SENTBEFORE', { sentBefore: '2026-08-19' }],
 			['SENTON', { sentOn: '2026-08-19' }],
 			['SENTSINCE', { sentSince: '2026-08-19' }],
-		])('maps %s', (atom, expected) => {
-			expect(toSearchObject([[atom, '19-Aug-2026']])).toEqual(expected);
+		])('maps %s', (key, expected) => {
+			expect(toSearchObject([[key, '19-Aug-2026']])).toEqual(expected);
 		});
 
 		it('accepts a Date and keeps its local calendar day', () => {
@@ -104,7 +105,7 @@ describe('toSearchObject', () => {
 		});
 	});
 
-	describe('keyword atoms', () => {
+	describe('keyword keys', () => {
 		it('maps KEYWORD and UNKEYWORD', () => {
 			expect(toSearchObject([['KEYWORD', 'todo']])).toEqual({ keyword: 'todo' });
 			expect(toSearchObject([['UNKEYWORD', 'todo']])).toEqual({ unKeyword: 'todo' });
@@ -120,7 +121,7 @@ describe('toSearchObject', () => {
 		});
 	});
 
-	describe('size atoms', () => {
+	describe('size keys', () => {
 		it('maps LARGER and SMALLER to numbers', () => {
 			expect(toSearchObject([['LARGER', '1024']])).toEqual({ larger: 1024 });
 			expect(toSearchObject([['SMALLER', 2048]])).toEqual({ smaller: 2048 });
@@ -136,8 +137,8 @@ describe('toSearchObject', () => {
 		});
 	});
 
-	describe('extension atoms', () => {
-		it('maps the Gmail atoms', () => {
+	describe('extension keys', () => {
+		it('maps the Gmail keys', () => {
 			expect(toSearchObject([['X-GM-RAW', 'has:attachment']])).toEqual({
 				gmraw: 'has:attachment',
 			});
@@ -271,7 +272,7 @@ describe('toSearchObject', () => {
 	});
 
 	describe('rejecting unusable input', () => {
-		it('throws naming the unknown atom', () => {
+		it('throws naming the unknown key', () => {
 			expect(() => toSearchObject(['BOGUS'])).toThrow(/BOGUS/);
 			expect(() => toSearchObject([['X-GM-EVERYTHING', 'yes']])).toThrow(/X-GM-EVERYTHING/);
 		});

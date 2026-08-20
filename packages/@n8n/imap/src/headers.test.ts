@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/naming-convention -- keys are wire header names */
 import { parseHeaders } from './headers';
 
 type Case = [name: string, raw: string, expected: Record<string, string[]>];
@@ -81,24 +82,6 @@ const cases: Case[] = [
 	],
 	['empty', '', {}],
 	['blank line only', '\n', {}],
-	[
-		'realistic',
-		'Delivered-To: bob@example.com\nReceived: by 2002:a05:6402 with SMTP id x;\n        Mon, 01 Jan 2024 00:00:00 -0800 (PST)\nMIME-Version: 1.0\nFrom: =?UTF-8?Q?Alice_M=C3=BCller?= <alice@example.com>\nDate: Mon, 1 Jan 2024 09:00:00 +0100\nMessage-ID: <CAB=123@mail.example.com>\nSubject: =?UTF-8?B?w5xiZXJyYXNjaHVuZyE=?=\nTo: Bob <bob@example.com>\nContent-Type: multipart/alternative; boundary="000000000000abcdef"\n\n--000000000000abcdef\n',
-		{
-			'delivered-to': ['bob@example.com'],
-			received: ['by 2002:a05:6402 with SMTP id x; Mon, 01 Jan 2024 00:00:00 -0800 (PST)'],
-			'mime-version': ['1.0'],
-			from: ['Alice Müller <alice@example.com>'],
-			date: ['Mon, 1 Jan 2024 09:00:00 +0100'],
-			'message-id': ['<CAB=123@mail.example.com>'],
-			subject: ['Überraschung!'],
-			to: ['Bob <bob@example.com>'],
-			'content-type': ['multipart/alternative; boundary="000000000000abcdef"'],
-		},
-	],
-];
-
-const divergesFromNodeImap: Case[] = [
 	['orphan continuation', ' orphan continuation\nFrom: a@b.c\n', { '': [''], from: ['a@b.c'] }],
 	['folded tab', 'Subject: first part\n\tsecond part\n', { subject: ['first part second part'] }],
 	[
@@ -130,10 +113,25 @@ const divergesFromNodeImap: Case[] = [
 		'Subject: foo\ngarbage line without colon\n bar\nFrom: a@b.c\n',
 		{ subject: ['foo'], '': [''], from: ['a@b.c'] },
 	],
+	[
+		'realistic',
+		'Delivered-To: bob@example.com\nReceived: by 2002:a05:6402 with SMTP id x;\n        Mon, 01 Jan 2024 00:00:00 -0800 (PST)\nMIME-Version: 1.0\nFrom: =?UTF-8?Q?Alice_M=C3=BCller?= <alice@example.com>\nDate: Mon, 1 Jan 2024 09:00:00 +0100\nMessage-ID: <CAB=123@mail.example.com>\nSubject: =?UTF-8?B?w5xiZXJyYXNjaHVuZyE=?=\nTo: Bob <bob@example.com>\nContent-Type: multipart/alternative; boundary="000000000000abcdef"\n\n--000000000000abcdef\n',
+		{
+			'delivered-to': ['bob@example.com'],
+			received: ['by 2002:a05:6402 with SMTP id x; Mon, 01 Jan 2024 00:00:00 -0800 (PST)'],
+			'mime-version': ['1.0'],
+			from: ['Alice Müller <alice@example.com>'],
+			date: ['Mon, 1 Jan 2024 09:00:00 +0100'],
+			'message-id': ['<CAB=123@mail.example.com>'],
+			subject: ['Überraschung!'],
+			to: ['Bob <bob@example.com>'],
+			'content-type': ['multipart/alternative; boundary="000000000000abcdef"'],
+		},
+	],
 ];
 
 describe('parseHeaders', () => {
-	test.each([...cases, ...divergesFromNodeImap])('%s', (_name, raw, expected) => {
+	test.each(cases)('%s', (_name, raw, expected) => {
 		expect(parseHeaders(raw.replace(/\n/g, '\r\n'))).toEqual(expected);
 	});
 

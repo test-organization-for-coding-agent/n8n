@@ -1,16 +1,20 @@
 import { EventEmitter } from 'events';
 import type { IDataObject, INode, INodeTypeBaseDescription, ITriggerFunctions } from 'n8n-workflow';
+import { NodeOperationError } from 'n8n-workflow';
 import type { Mock } from 'vitest';
 import { mock } from 'vitest-mock-extended';
 
 import { type ICredentialsDataImap } from '@credentials/Imap.credentials';
 
-import { EmailReadImapV2 } from '../../v2/EmailReadImapV2.node';
+import { EmailReadImapV2 } from './EmailReadImapV2.node';
+import { getNewEmails } from './utils';
 
 const { connectMock } = vi.hoisted(() => ({ connectMock: vi.fn() }));
 
 vi.mock('@n8n/imap', () => ({ ImapSimple: { connect: connectMock } }));
-vi.mock('../../v2/utils', () => ({ getNewEmails: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('./utils', () => ({ getNewEmails: vi.fn() }));
+
+const fetched = vi.mocked(getNewEmails);
 
 const neverSettles = async <T>(): Promise<T> => await new Promise<T>(() => {});
 
@@ -26,7 +30,7 @@ const createConnection = () =>
 
 type MockConnection = ReturnType<typeof createConnection>;
 
-describe('EmailReadImapV2 connection liveness', () => {
+describe('EmailReadImapV2', () => {
 	const staticData: IDataObject = {};
 
 	const triggerFunctions = mock<ITriggerFunctions>({
@@ -81,6 +85,7 @@ describe('EmailReadImapV2 connection liveness', () => {
 		vi.useFakeTimers();
 		Object.keys(staticData).forEach((key) => delete staticData[key]);
 		connectMock.mockReset();
+		fetched.mockReset().mockResolvedValue(undefined);
 
 		triggerFunctions.getCredentials.calledWith('imap').mockResolvedValue(credentials);
 		triggerFunctions.getNode.mockReturnValue(mock<INode>({ typeVersion: 2.1 }));
@@ -105,10 +110,130 @@ describe('EmailReadImapV2 connection liveness', () => {
 
 		expect(connectMock).toHaveBeenCalledWith(
 			expect.objectContaining({
-				inactivityTimeout: expect.any(Number),
-				imap: expect.objectContaining({ idleInterval: expect.any(Number) }),
+				socketTimeout: expect.any(Number),
+				maxIdleTime: expect.any(Number),
 			}),
 		);
+	});
+
+	describe('backlog and arrivals', () => {
+		// The mailbox reports what it already holds on SELECT, not as an arrival, so nothing
+		// would look at a backlog if the node only listened for `exists`.
+		it('drains a mailbox that already holds mail when the trigger activates', async () => {
+			const connection = createConnection();
+			connection.openBox.mockResolvedValue({ exists: 3 });
+			connectMock.mockResolvedValueOnce(connection);
+
+			await startTrigger();
+
+			await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+		});
+
+		it('leaves an empty mailbox alone', async () => {
+			const connection = createConnection();
+			connection.openBox.mockResolvedValue({ exists: 0 });
+			connectMock.mockResolvedValueOnce(connection);
+
+			await startTrigger();
+
+			expect(fetched).not.toHaveBeenCalled();
+		});
+
+		it('fetches when the server announces an arrival', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger();
+
+			connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+
+			await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
+		});
+
+		it('ignores an exists event that only reports expunged messages', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger();
+
+			connection.emit('exists', { path: 'INBOX', count: 1, prevCount: 3 });
+
+			expect(fetched).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('search criteria', () => {
+		it('does not accumulate UID filters across arrivals', async () => {
+			const criteriaPerFetch: unknown[][] = [];
+			fetched.mockImplementation(async function (this: ITriggerFunctions, { searchCriteria }) {
+				criteriaPerFetch.push([...searchCriteria]);
+				// Past the first fetch the node takes the UID path rather than the SINCE one.
+				const data = this.getWorkflowStaticData('node');
+				data.lastMessageUid = ((data.lastMessageUid as number) ?? 0) + 1;
+			});
+
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger({ trackLastMessageId: true });
+
+			for (let i = 0; i < 11; i++) {
+				connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+				await vi.waitFor(() => expect(criteriaPerFetch).toHaveLength(i + 1));
+			}
+
+			const last = criteriaPerFetch[criteriaPerFetch.length - 1];
+			expect(last.filter((c) => Array.isArray(c) && c[0] === 'UID')).toHaveLength(1);
+		});
+	});
+
+	describe('a connection that fails', () => {
+		it('reports the error to the error workflow', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger();
+
+			const error = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+			connection.emit('error', error);
+
+			expect(triggerFunctions.emitError).toHaveBeenCalledWith(error);
+		});
+
+		it('reports an actionable error when the server closes without one', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger();
+
+			connection.emit('close', false);
+
+			const emitted = (triggerFunctions.emitError as Mock).mock.calls[0][0] as NodeOperationError;
+			expect(emitted).toBeInstanceOf(NodeOperationError);
+			expect(emitted.message).toBe('IMAP connection closed unexpectedly');
+			expect(emitted.description).toContain('retry reactivating the workflow');
+		});
+
+		it('reports once when the error is followed by a close', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger();
+
+			connection.emit('error', new Error('read ECONNRESET'));
+			connection.emit('close', true);
+
+			expect(triggerFunctions.emitError).toHaveBeenCalledTimes(1);
+		});
+
+		it('stops listening once the connection is gone', async () => {
+			const connection = createConnection();
+			connectMock.mockResolvedValueOnce(connection);
+			await startTrigger();
+
+			expect(connection.listenerCount('close')).toBeGreaterThanOrEqual(1);
+			expect(connection.listenerCount('error')).toBeGreaterThanOrEqual(1);
+
+			connection.emit('error', new Error('read ECONNRESET'));
+			connection.emit('close', true);
+
+			expect(connection.listenerCount('close')).toBe(0);
+			expect(connection.listenerCount('error')).toBe(0);
+		});
 	});
 
 	describe('forced reconnect against an unresponsive socket', () => {

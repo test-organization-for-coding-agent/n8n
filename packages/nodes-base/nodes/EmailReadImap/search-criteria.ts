@@ -1,9 +1,10 @@
+/* eslint-disable @typescript-eslint/naming-convention -- keys are IMAP search keys and header names */
 import type { SearchObject } from '@n8n/imap';
 
-/** A single node-imap search criterion: a bare atom, or an atom with arguments. */
+/** A single node-imap search criterion: a bare search key, or a search key with arguments. */
 export type SearchCriteria = string | [string, ...unknown[]];
 
-const FLAG_ATOMS: Record<string, SearchObject | undefined> = {
+const FLAG_KEYS: Record<string, SearchObject | undefined> = {
 	ALL: { all: true },
 	ANSWERED: { answered: true },
 	DELETED: { deleted: true },
@@ -22,7 +23,7 @@ const FLAG_ATOMS: Record<string, SearchObject | undefined> = {
 
 type ValueBuilder<T> = (value: T) => SearchObject;
 
-const STRING_ATOMS: Record<string, ValueBuilder<string> | undefined> = {
+const STRING_KEYS: Record<string, ValueBuilder<string> | undefined> = {
 	BCC: (value) => ({ bcc: value }),
 	BODY: (value) => ({ body: value }),
 	CC: (value) => ({ cc: value }),
@@ -32,7 +33,7 @@ const STRING_ATOMS: Record<string, ValueBuilder<string> | undefined> = {
 	TO: (value) => ({ to: value }),
 };
 
-const DATE_ATOMS: Record<string, ValueBuilder<string> | undefined> = {
+const DATE_KEYS: Record<string, ValueBuilder<string> | undefined> = {
 	BEFORE: (value) => ({ before: value }),
 	ON: (value) => ({ on: value }),
 	SINCE: (value) => ({ since: value }),
@@ -41,42 +42,42 @@ const DATE_ATOMS: Record<string, ValueBuilder<string> | undefined> = {
 	SENTSINCE: (value) => ({ sentSince: value }),
 };
 
-const KEYWORD_ATOMS: Record<string, ValueBuilder<string> | undefined> = {
+const KEYWORD_KEYS: Record<string, ValueBuilder<string> | undefined> = {
 	KEYWORD: (value) => ({ keyword: value }),
 	UNKEYWORD: (value) => ({ unKeyword: value }),
 };
 
-const SIZE_ATOMS: Record<string, ValueBuilder<number> | undefined> = {
+const SIZE_KEYS: Record<string, ValueBuilder<number> | undefined> = {
 	LARGER: (value) => ({ larger: value }),
 	SMALLER: (value) => ({ smaller: value }),
 };
 
 const SEQUENCE_PART = /^(?:[1-9]\d*|\*)(?::(?:[1-9]\d*|\*))?$/;
 
-const toText = (atom: string, value: unknown): string => {
+const toText = (key: string, value: unknown): string => {
 	const text = String(value);
 	// imapflow's compiler either skips a falsy value - dropping the criterion and widening the
-	// search - or compiles it to an empty atom, so no atom here has a use for one.
+	// search - or compiles it to an empty atom, so no search key here has a use for one.
 	if (text === '') {
-		throw new Error(`IMAP search criterion "${atom}" needs a non-empty value.`);
+		throw new Error(`IMAP search criterion "${key}" needs a non-empty value.`);
 	}
 	return text;
 };
 
-const requireArgs = (atom: string, args: unknown[], count: number) => {
+const requireArgs = (key: string, args: unknown[], count: number) => {
 	if (args.length !== count) {
 		throw new Error(
-			`IMAP search criterion "${atom}" takes ${count} argument(s), got ${args.length}.`,
+			`IMAP search criterion "${key}" takes ${count} argument(s), got ${args.length}.`,
 		);
 	}
 };
 
-const toDate = (atom: string, value: unknown): string => {
+const toDate = (key: string, value: unknown): string => {
 	const parsed =
 		value instanceof Date ? value : new Date(typeof value === 'number' ? value : String(value));
 	if (Number.isNaN(parsed.getTime())) {
 		throw new Error(
-			`IMAP search criterion "${atom}" needs a Date or a parseable date string, got "${String(value)}".`,
+			`IMAP search criterion "${key}" needs a Date or a parseable date string, got "${String(value)}".`,
 		);
 	}
 	// Deliberately a string: given a Date, imapflow rewrites SINCE/BEFORE into a
@@ -88,18 +89,16 @@ const toDate = (atom: string, value: unknown): string => {
 	return `${parsed.getFullYear()}-${month}-${day}`;
 };
 
-const toModseq = (atom: string, value: unknown): bigint => {
+const toModseq = (key: string, value: unknown): bigint => {
 	let modseq: bigint;
 	try {
 		modseq = BigInt(String(value));
 	} catch {
-		throw new Error(
-			`IMAP search criterion "${atom}" needs a whole number, got "${String(value)}".`,
-		);
+		throw new Error(`IMAP search criterion "${key}" needs a whole number, got "${String(value)}".`);
 	}
 	// imapflow's compiler skips a zero value, which would drop the criterion.
 	if (modseq < 1n) {
-		throw new Error(`IMAP search criterion "${atom}" needs a positive value, got "${modseq}".`);
+		throw new Error(`IMAP search criterion "${key}" needs a positive value, got "${modseq}".`);
 	}
 	return modseq;
 };
@@ -113,112 +112,112 @@ const toSequenceSet = (values: unknown[]): string | undefined => {
 const isCriteria = (value: unknown): value is SearchCriteria =>
 	typeof value === 'string' || (Array.isArray(value) && typeof value[0] === 'string');
 
-const toObject = (atom: string, args: unknown[]): SearchObject => {
-	const key = atom.toUpperCase();
+const toObject = (key: string, args: unknown[]): SearchObject => {
+	const upper = key.toUpperCase();
 
-	const flag = FLAG_ATOMS[key];
+	const flag = FLAG_KEYS[upper];
 	// copied because `mergeInto` mutates its target
 	if (flag) return { ...flag };
 
-	const stringAtom = STRING_ATOMS[key];
-	if (stringAtom) {
-		requireArgs(atom, args, 1);
-		return stringAtom(toText(atom, args[0]));
+	const buildString = STRING_KEYS[upper];
+	if (buildString) {
+		requireArgs(key, args, 1);
+		return buildString(toText(key, args[0]));
 	}
 
-	const dateAtom = DATE_ATOMS[key];
-	if (dateAtom) {
-		requireArgs(atom, args, 1);
-		return dateAtom(toDate(atom, args[0]));
+	const buildDate = DATE_KEYS[upper];
+	if (buildDate) {
+		requireArgs(key, args, 1);
+		return buildDate(toDate(key, args[0]));
 	}
 
-	const keywordAtom = KEYWORD_ATOMS[key];
-	if (keywordAtom) {
-		requireArgs(atom, args, 1);
-		const keyword = toText(atom, args[0]);
+	const buildKeyword = KEYWORD_KEYS[upper];
+	if (buildKeyword) {
+		requireArgs(key, args, 1);
+		const keyword = toText(key, args[0]);
 		// imapflow's formatFlag turns \Recent into `false`, which its compiler then renders as
 		// `NOT KEYWORD false` — the inverse of what was asked for.
 		if (keyword.toLowerCase() === '\\recent') {
-			throw new Error(`IMAP search criterion "${atom}" cannot be used with the \\Recent flag.`);
+			throw new Error(`IMAP search criterion "${key}" cannot be used with the \\Recent flag.`);
 		}
-		return keywordAtom(keyword);
+		return buildKeyword(keyword);
 	}
 
-	const sizeAtom = SIZE_ATOMS[key];
-	if (sizeAtom) {
-		requireArgs(atom, args, 1);
+	const buildSize = SIZE_KEYS[upper];
+	if (buildSize) {
+		requireArgs(key, args, 1);
 		const size = parseInt(String(args[0]), 10);
 		if (Number.isNaN(size)) {
-			throw new Error(`IMAP search criterion "${atom}" needs a number, got "${String(args[0])}".`);
+			throw new Error(`IMAP search criterion "${key}" needs a number, got "${String(args[0])}".`);
 		}
 		// imapflow's compiler skips a zero value, and a dropped SMALLER matches every message.
 		if (size < 1) {
 			throw new Error(
-				`IMAP search criterion "${atom}" needs a positive number of bytes, got "${size}".`,
+				`IMAP search criterion "${key}" needs a positive number of bytes, got "${size}".`,
 			);
 		}
-		return sizeAtom(size);
+		return buildSize(size);
 	}
 
-	switch (key) {
+	switch (upper) {
 		case 'HEADER': {
-			requireArgs(atom, args, 2);
+			requireArgs(key, args, 2);
 			// An empty value is the "header is present" form, so only the field name is required.
-			return { header: { [toText(atom, args[0])]: String(args[1]) } };
+			return { header: { [toText(key, args[0])]: String(args[1]) } };
 		}
 
 		case 'UID': {
 			const uid = toSequenceSet(args);
 			if (!uid) {
 				throw new Error(
-					`IMAP search criterion "${atom}" needs a sequence set such as "42:*", got "${args.map(String).join(',')}".`,
+					`IMAP search criterion "${key}" needs a sequence set such as "42:*", got "${args.map(String).join(',')}".`,
 				);
 			}
 			return { uid };
 		}
 
 		case 'OR': {
-			requireArgs(atom, args, 2);
+			requireArgs(key, args, 2);
 			if (!isCriteria(args[0]) || !isCriteria(args[1])) {
-				throw new Error(`IMAP search criterion "${atom}" takes two search criteria as arguments.`);
+				throw new Error(`IMAP search criterion "${key}" takes two search criteria as arguments.`);
 			}
 			return { or: [criterionToObject(args[0]), criterionToObject(args[1])] };
 		}
 
 		case 'X-GM-RAW': {
-			requireArgs(atom, args, 1);
-			return { gmraw: toText(atom, args[0]) };
+			requireArgs(key, args, 1);
+			return { gmraw: toText(key, args[0]) };
 		}
 
 		// imapflow drops emailId and threadId without a word when the server advertises neither
 		// OBJECTID nor X-GM-EXT-1, which widens the search — nothing here can detect that.
 		case 'X-GM-MSGID': {
-			requireArgs(atom, args, 1);
-			return { emailId: toText(atom, args[0]) };
+			requireArgs(key, args, 1);
+			return { emailId: toText(key, args[0]) };
 		}
 
 		case 'X-GM-THRID': {
-			requireArgs(atom, args, 1);
-			return { threadId: toText(atom, args[0]) };
+			requireArgs(key, args, 1);
+			return { threadId: toText(key, args[0]) };
 		}
 
 		case 'X-GM-LABELS': {
-			requireArgs(atom, args, 1);
-			return { labels: { has: [toText(atom, args[0])] } };
+			requireArgs(key, args, 1);
+			return { labels: { has: [toText(key, args[0])] } };
 		}
 
 		case 'MODSEQ': {
-			requireArgs(atom, args, 1);
-			return { modseq: toModseq(atom, args[0]) };
+			requireArgs(key, args, 1);
+			return { modseq: toModseq(key, args[0]) };
 		}
 	}
 
-	// node-imap's last resort: an atom that is not a keyword may still be a sequence set.
-	const seq = toSequenceSet([atom, ...args]);
+	// node-imap's last resort: a criterion that matches no known search key may still be a sequence set.
+	const seq = toSequenceSet([key, ...args]);
 	if (seq) return { seq };
 
 	throw new Error(
-		`Unknown IMAP search criterion "${atom}". Expected a standard IMAP search key such as "UNSEEN", ["SINCE", "19-Aug-2026"] or ["UID", "42:*"].`,
+		`Unknown IMAP search criterion "${key}". Expected a standard IMAP search key such as "UNSEEN", ["SINCE", "19-Aug-2026"] or ["UID", "42:*"].`,
 	);
 };
 
@@ -228,17 +227,17 @@ const parseCriterion = (criterion: SearchCriteria) => {
 			`Unexpected IMAP search criterion, expected a string or an array: ${JSON.stringify(criterion)}`,
 		);
 	}
-	const atom = typeof criterion === 'string' ? criterion : criterion[0];
+	const key = typeof criterion === 'string' ? criterion : criterion[0];
 	const args: unknown[] = typeof criterion === 'string' ? [] : criterion.slice(1);
 
-	return atom.startsWith('!')
-		? { atom: atom.slice(1), args, negated: true }
-		: { atom, args, negated: false };
+	return key.startsWith('!')
+		? { key: key.slice(1), args, negated: true }
+		: { key, args, negated: false };
 };
 
 const criterionToObject = (criterion: SearchCriteria): SearchObject => {
-	const { atom, args, negated } = parseCriterion(criterion);
-	const object = toObject(atom, args);
+	const { key, args, negated } = parseCriterion(criterion);
+	const object = toObject(key, args);
 	return negated ? { not: object } : object;
 };
 
@@ -289,7 +288,7 @@ export function toSearchObject(criteria: SearchCriteria[]): SearchObject {
 
 	for (const criterion of criteria) {
 		const parsed = parseCriterion(criterion);
-		const object = toObject(parsed.atom, parsed.args);
+		const object = toObject(parsed.key, parsed.args);
 		(parsed.negated ? negated : positive).push(object);
 	}
 

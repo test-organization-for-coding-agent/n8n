@@ -5,8 +5,8 @@ import { FakeImapServer } from './fake-imap-server';
  * The reported failure is an IMAP connection that stops responding while its
  * socket stays ESTABLISHED.
  *
- * imapflow detects this, but only because `idleInterval` keeps breaking IDLE:
- * an open IDLE suspends `inactivityTimeout`, so without it a dead connection is
+ * imapflow detects this, but only because `maxIdleTime` keeps breaking IDLE:
+ * an open IDLE suspends `socketTimeout`, so without it a dead connection is
  * indistinguishable from a quiet one. Detection then costs two timeouts, since
  * the first is spent on a recovery NOOP.
  *
@@ -21,10 +21,7 @@ const INACTIVITY_TIMEOUT = 1_000;
 /** imapflow spends the first timeout on a recovery NOOP and reports on the second. */
 const DETECTION_WINDOW = 2 * INACTIVITY_TIMEOUT;
 
-type Overrides = {
-	inactivityTimeout?: number;
-	onMail?: (count: number) => void;
-};
+type Overrides = { socketTimeout?: number };
 
 function useFakeServer(secure: boolean) {
 	let server: FakeImapServer;
@@ -43,23 +40,21 @@ function useFakeServer(secure: boolean) {
 		},
 		open: async (overrides: Overrides = {}) =>
 			await ImapSimple.connect({
-				imap: {
-					user: 'user',
-					password: 'password',
-					host: '127.0.0.1',
-					port,
-					tls: secure,
-					authTimeout: 5_000,
-					idleInterval: IDLE_INTERVAL,
-					...(secure ? { tlsOptions: { rejectUnauthorized: false, servername: 'localhost' } } : {}),
-				},
+				host: '127.0.0.1',
+				port,
+				secure,
+				auth: { user: 'user', pass: 'password' },
+				connectionTimeout: 5_000,
+				greetingTimeout: 5_000,
+				maxIdleTime: IDLE_INTERVAL,
+				...(secure ? { tls: { rejectUnauthorized: false, servername: 'localhost' } } : {}),
 				...overrides,
 			}),
 	};
 }
 
 const reportsSilenceAsAnError = (fake: ReturnType<typeof useFakeServer>) => async () => {
-	const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
+	const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 	await connection.openBox('INBOX');
 
 	const errored = new Promise<Error>((resolve) => connection.once('error', resolve));
@@ -81,29 +76,25 @@ describe('unresponsive IMAP connection', () => {
 	});
 
 	it('reports mail already in the mailbox on open, so a reconnect drains the backlog', async () => {
-		const onEmpty: number[] = [];
-		const empty = await fake.open({ onMail: (count) => onEmpty.push(count) });
-		await empty.openBox('INBOX');
-		empty.end();
-
-		expect(onEmpty).toEqual([]);
-
 		fake.server.exists = 3;
 
-		const onBacklog: number[] = [];
-		const backlog = await fake.open({ onMail: (count) => onBacklog.push(count) });
-		await backlog.openBox('INBOX');
-		backlog.end();
+		const connection = await fake.open();
+		const arrivals: number[] = [];
+		connection.on('exists', ({ count }) => arrivals.push(count));
 
-		// Exactly one notification: imapflow folded the SELECT's `* 3 EXISTS` into the
-		// mailbox object without also emitting an `exists` event we would double-count.
-		expect(onBacklog).toEqual([3]);
+		const mailbox = await connection.openBox('INBOX');
+		connection.end();
+
+		expect(mailbox.exists).toBe(3);
+		// The backlog is only on the mailbox: imapflow folds the SELECT's `* 3 EXISTS` into it
+		// without also emitting an `exists` event a caller would double-count.
+		expect(arrivals).toEqual([]);
 	});
 
 	it('reports an error once the server stops responding', reportsSilenceAsAnError(fake));
 
 	it('reports an error when the server never confirms the restarted IDLE', async () => {
-		const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
+		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
 
 		const errored = new Promise<Error>((resolve) => connection.once('error', resolve));
@@ -113,7 +104,7 @@ describe('unresponsive IMAP connection', () => {
 	});
 
 	it('closes the connection once the server stops responding', async () => {
-		const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
+		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
 
 		const closed = new Promise<void>((resolve) => connection.once('close', () => resolve()));
@@ -124,7 +115,7 @@ describe('unresponsive IMAP connection', () => {
 	});
 
 	it('leaves a connection alone while the server keeps talking', async () => {
-		const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
+		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
 
 		const failures: string[] = [];
@@ -141,7 +132,7 @@ describe('unresponsive IMAP connection', () => {
 	});
 
 	it('rejects a command instead of hanging when the server never answers', async () => {
-		const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
+		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
 		connection.on('error', () => {});
 

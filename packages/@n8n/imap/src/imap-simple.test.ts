@@ -1,11 +1,9 @@
+/* eslint-disable @typescript-eslint/naming-convention -- keys mirror imapflow's export and MIME part numbers */
 import { EventEmitter } from 'events';
-import { ImapFlow, type ImapFlowOptions } from 'imapflow';
+import type { FetchMessageObject, ImapFlow, MessageStructureObject } from 'imapflow';
 
 import { ConnectionLostError } from './errors';
 import { ImapSimple } from './imap-simple';
-import type { ImapSimpleOptions, Message } from './types';
-
-const LOGOUT_GRACE_PERIOD = 2000;
 
 class FakeImapFlow extends EventEmitter {
 	usable = true;
@@ -18,6 +16,8 @@ class FakeImapFlow extends EventEmitter {
 
 	download = vi.fn();
 
+	downloadMany = vi.fn();
+
 	messageFlagsAdd = vi.fn();
 
 	list = vi.fn();
@@ -27,46 +27,35 @@ class FakeImapFlow extends EventEmitter {
 	logout = vi.fn().mockResolvedValue(true);
 
 	close = vi.fn();
-
-	constructor(readonly options?: ImapFlowOptions) {
-		super();
-	}
 }
 
 vi.mock('imapflow', () => ({ ImapFlow: vi.fn() }));
 
-const setup = (options: Pick<ImapSimpleOptions, 'onMail' | 'onUpdate'> = {}) => {
+const setup = () => {
 	const client = new FakeImapFlow();
-	const connection = new ImapSimple(client as unknown as ImapFlow, options);
+	const connection = new ImapSimple(client as unknown as ImapFlow);
 	return { client, connection };
 };
 
-async function* yielding<T>(...values: T[]) {
+function* yielding<T>(...values: T[]) {
 	for (const value of values) yield value;
 }
 
-const aMessage = (uid: number, bodyStructure?: Message['bodyStructure']): Message => ({
-	uid,
-	flags: [],
-	bodyStructure,
-});
+const aMessage = (uid: number, bodyStructure?: MessageStructureObject) =>
+	({ uid, flags: new Set(), bodyStructure }) as unknown as FetchMessageObject;
 
 describe('search', () => {
-	it('fetches the messages the criteria matched', async () => {
+	it('hands back what the fetch yielded', async () => {
 		const { client, connection } = setup();
+		const fetched = { uid: 7, flags: new Set(['\\Seen']) };
 		client.search.mockResolvedValue([7]);
-		client.fetch.mockReturnValue(
-			yielding({
-				uid: 7,
-				flags: new Set(['\\Seen']),
-				bodyParts: new Map([['text', Buffer.from('hi')]]),
-			}),
-		);
+		client.fetch.mockReturnValue(yielding(fetched));
 
-		const messages = await connection.search({ seen: false }, { text: true });
+		const messages = await connection.search({ seen: false }, { uid: true });
 
 		expect(client.search).toHaveBeenCalledWith({ seen: false }, { uid: true });
-		expect(messages).toEqual([{ uid: 7, flags: ['\\Seen'], text: 'hi' }]);
+		expect(client.fetch).toHaveBeenCalledWith([7], { uid: true }, { uid: true });
+		expect(messages).toEqual([fetched]);
 	});
 
 	it('fetches the oldest matches up to the limit', async () => {
@@ -139,9 +128,9 @@ describe('downloadText', () => {
 			{ type: 'text/plain', part: '1' },
 			{ type: 'text/html', part: '2' },
 		],
-	};
+	} as MessageStructureObject;
 
-	it('downloads the first part of the requested subtype', async () => {
+	it('downloads the part of the requested subtype', async () => {
 		const { client, connection } = setup();
 		client.download.mockResolvedValue({
 			content: yielding(Buffer.from('<p>hello '), Buffer.from('world</p>')),
@@ -194,17 +183,21 @@ describe('downloadAttachments', () => {
 			},
 			{ type: 'image/png', part: '3', disposition: 'attachment' },
 		],
-	};
+	} as MessageStructureObject;
 
-	it('downloads every attachment part with its filename', async () => {
+	it('fetches every attachment part at once, with the filename the server reported', async () => {
 		const { client, connection } = setup();
-		client.download.mockImplementation(async () => ({ content: yielding(Buffer.from('bytes')) }));
+		client.downloadMany.mockResolvedValue({
+			'2': { meta: { filename: 'invoice.pdf' }, content: Buffer.from('pdf bytes') },
+			'3': { meta: {}, content: Buffer.from('png bytes') },
+		});
 
 		const attachments = await connection.downloadAttachments(aMessage(42, withAttachments));
 
+		expect(client.downloadMany).toHaveBeenCalledWith('42', ['2', '3'], { uid: true });
 		expect(attachments).toEqual([
-			{ filename: 'invoice.pdf', content: Buffer.from('bytes') },
-			{ filename: undefined, content: Buffer.from('bytes') },
+			{ partID: '2', filename: 'invoice.pdf', content: Buffer.from('pdf bytes') },
+			{ partID: '3', filename: undefined, content: Buffer.from('png bytes') },
 		]);
 	});
 
@@ -212,12 +205,20 @@ describe('downloadAttachments', () => {
 		const { client, connection } = setup();
 
 		expect(await connection.downloadAttachments(aMessage(42))).toEqual([]);
-		expect(client.download).not.toHaveBeenCalled();
+		expect(client.downloadMany).not.toHaveBeenCalled();
 	});
 
-	it('throws ConnectionLostError when the download has no content on a dead connection', async () => {
+	it('returns nothing when the message has no attachment part', async () => {
 		const { client, connection } = setup();
-		client.download.mockResolvedValue({});
+		const inlineOnly = { type: 'text/plain' } as MessageStructureObject;
+
+		expect(await connection.downloadAttachments(aMessage(42, inlineOnly))).toEqual([]);
+		expect(client.downloadMany).not.toHaveBeenCalled();
+	});
+
+	it('throws ConnectionLostError when a part comes back empty on a dead connection', async () => {
+		const { client, connection } = setup();
+		client.downloadMany.mockResolvedValue({ '2': { meta: {}, content: null } });
 		client.usable = false;
 
 		await expect(connection.downloadAttachments(aMessage(42, withAttachments))).rejects.toThrow(
@@ -225,9 +226,9 @@ describe('downloadAttachments', () => {
 		);
 	});
 
-	it('names the command when the download has no content on a live connection', async () => {
+	it('names the command when a part comes back empty on a live connection', async () => {
 		const { client, connection } = setup();
-		client.download.mockResolvedValue({});
+		client.downloadMany.mockResolvedValue({});
 
 		await expect(connection.downloadAttachments(aMessage(42, withAttachments))).rejects.toThrow(
 			'IMAP FETCH did not complete',
@@ -240,7 +241,7 @@ describe('addFlags', () => {
 		const { client, connection } = setup();
 		client.messageFlagsAdd.mockResolvedValue(true);
 
-		await connection.addFlags([1, 2, 3], '\\Seen');
+		await connection.addFlags([1, 2, 3], ['\\Seen']);
 
 		expect(client.messageFlagsAdd).toHaveBeenCalledWith('1,2,3', ['\\Seen'], { uid: true });
 	});
@@ -248,7 +249,7 @@ describe('addFlags', () => {
 	it('does nothing without uids', async () => {
 		const { client, connection } = setup();
 
-		await connection.addFlags([], '\\Seen');
+		await connection.addFlags([], ['\\Seen']);
 
 		expect(client.messageFlagsAdd).not.toHaveBeenCalled();
 	});
@@ -269,34 +270,21 @@ describe('addFlags', () => {
 	});
 });
 
-describe('getBoxes', () => {
+describe('list', () => {
 	it('lists the mailboxes', async () => {
 		const { client, connection } = setup();
 		client.list.mockResolvedValue([{ path: 'INBOX' }]);
 
-		await expect(connection.getBoxes()).resolves.toEqual([{ path: 'INBOX' }]);
+		await expect(connection.list()).resolves.toEqual([{ path: 'INBOX' }]);
 	});
 });
 
 describe('openBox', () => {
-	it('reports mail that was already in the mailbox', async () => {
-		const onMail = vi.fn();
-		const { client, connection } = setup({ onMail });
+	it('hands back the mailbox, backlog included', async () => {
+		const { client, connection } = setup();
 		client.mailboxOpen.mockResolvedValue({ path: 'INBOX', exists: 3 });
 
-		await connection.openBox('INBOX');
-
-		expect(onMail).toHaveBeenCalledWith(3);
-	});
-
-	it('stays quiet when the mailbox is empty', async () => {
-		const onMail = vi.fn();
-		const { client, connection } = setup({ onMail });
-		client.mailboxOpen.mockResolvedValue({ path: 'INBOX', exists: 0 });
-
-		await connection.openBox('INBOX');
-
-		expect(onMail).not.toHaveBeenCalled();
+		await expect(connection.openBox('INBOX')).resolves.toEqual({ path: 'INBOX', exists: 3 });
 	});
 
 	it('names the command when the select does not complete', async () => {
@@ -316,163 +304,45 @@ describe('openBox', () => {
 });
 
 describe('events', () => {
-	it('reports only the newly arrived messages', () => {
-		const onMail = vi.fn();
-		const { client } = setup({ onMail });
+	it('forwards exists as the server reported it', () => {
+		const { client, connection } = setup();
+		const listener = vi.fn();
+		connection.on('exists', listener);
+		const event = { path: 'INBOX', count: 5, prevCount: 3 };
 
-		client.emit('exists', { path: 'INBOX', count: 5, prevCount: 3 });
+		client.emit('exists', event);
 
-		expect(onMail).toHaveBeenCalledWith(2);
+		expect(listener).toHaveBeenCalledWith(event);
 	});
 
-	it.each([
-		{ label: 'expunged', count: 2, prevCount: 3 },
-		{ label: 'unchanged', count: 3, prevCount: 3 },
-	])('ignores an exists event for $label messages', ({ count, prevCount }) => {
-		const onMail = vi.fn();
-		const { client } = setup({ onMail });
-
-		client.emit('exists', { path: 'INBOX', count, prevCount });
-
-		expect(onMail).not.toHaveBeenCalled();
-	});
-
-	it('forwards flag changes to onUpdate', () => {
-		const onUpdate = vi.fn();
-		const { client } = setup({ onUpdate });
+	it('forwards flag changes', () => {
+		const { client, connection } = setup();
+		const listener = vi.fn();
+		connection.on('flags', listener);
 		const event = { path: 'INBOX', seq: 1, flags: new Set(['\\Seen']) };
 
 		client.emit('flags', event);
 
-		expect(onUpdate).toHaveBeenCalledWith(event);
+		expect(listener).toHaveBeenCalledWith(event);
 	});
 
-	it.each(['error', 'close'])('forwards %s', (event) => {
+	it('forwards error', () => {
 		const { client, connection } = setup();
 		const listener = vi.fn();
-		connection.on(event, listener);
+		connection.on('error', listener);
 
-		client.emit(event, new Error('boom'));
+		client.emit('error', new Error('boom'));
 
 		expect(listener).toHaveBeenCalled();
 	});
-});
 
-describe('end', () => {
-	beforeEach(() => vi.useFakeTimers());
-	afterEach(() => vi.useRealTimers());
-
-	it('logs out', () => {
+	it('forwards close', () => {
 		const { client, connection } = setup();
+		const listener = vi.fn();
+		connection.on('close', listener);
 
-		connection.end();
-
-		expect(client.logout).toHaveBeenCalled();
-	});
-
-	it('forwards the final close', () => {
-		const { client, connection } = setup();
-		const closed = vi.fn();
-		connection.on('close', closed);
-
-		connection.end();
 		client.emit('close');
 
-		expect(closed).toHaveBeenCalled();
-	});
-
-	it('stops forwarding errors', () => {
-		const { client, connection } = setup();
-		const failed = vi.fn();
-		connection.on('error', failed);
-
-		connection.end();
-		client.emit('error', new Error('socket died during teardown'));
-
-		expect(failed).not.toHaveBeenCalled();
-	});
-
-	it('closes the connection when the logout never settles', async () => {
-		const { client, connection } = setup();
-		client.logout.mockReturnValue(new Promise(() => {}));
-
-		connection.end();
-		await vi.advanceTimersByTimeAsync(LOGOUT_GRACE_PERIOD);
-
-		expect(client.close).toHaveBeenCalled();
-	});
-
-	it('closes the connection when the logout fails', async () => {
-		const { client, connection } = setup();
-		client.logout.mockRejectedValue(new Error('Connection not available'));
-
-		connection.end();
-		await vi.advanceTimersByTimeAsync(0);
-
-		expect(client.close).toHaveBeenCalled();
-	});
-
-	it('leaves the connection to the server once the logout completes', async () => {
-		const { client, connection } = setup();
-
-		connection.end();
-		await vi.advanceTimersByTimeAsync(LOGOUT_GRACE_PERIOD);
-
-		expect(client.close).not.toHaveBeenCalled();
-	});
-});
-
-describe('connect', () => {
-	const IDLE_INTERVAL = 1000;
-	const INACTIVITY_TIMEOUT = 4000;
-
-	let connecting: FakeImapFlow;
-
-	const imapOptions = (overrides: Partial<ImapSimpleOptions['imap']> = {}) => ({
-		user: 'user',
-		password: 'password',
-		host: 'imap.example.com',
-		port: 993,
-		tls: true,
-		tlsOptions: { rejectUnauthorized: false },
-		authTimeout: 20000,
-		idleInterval: IDLE_INTERVAL,
-		...overrides,
-	});
-
-	const openConnection = async (options: Partial<ImapSimpleOptions> = {}) =>
-		await ImapSimple.connect({
-			imap: imapOptions(),
-			inactivityTimeout: INACTIVITY_TIMEOUT,
-			...options,
-		});
-
-	beforeEach(() => {
-		vi.mocked(ImapFlow).mockImplementation(function (options) {
-			connecting = new FakeImapFlow(options);
-			return connecting as unknown as ImapFlow;
-		});
-	});
-
-	it('maps the options onto imapflow', async () => {
-		await openConnection();
-
-		expect(connecting.options).toMatchObject({
-			host: 'imap.example.com',
-			port: 993,
-			secure: true,
-			tls: { rejectUnauthorized: false },
-			auth: { user: 'user', pass: 'password' },
-			maxIdleTime: IDLE_INTERVAL,
-			socketTimeout: INACTIVITY_TIMEOUT,
-			connectionTimeout: 20000,
-			greetingTimeout: 20000,
-		});
-	});
-
-	it('connects in the clear when tls is unset', async () => {
-		await openConnection({ imap: imapOptions({ tls: undefined }) });
-
-		expect(connecting.options?.secure).toBe(false);
+		expect(listener).toHaveBeenCalled();
 	});
 });

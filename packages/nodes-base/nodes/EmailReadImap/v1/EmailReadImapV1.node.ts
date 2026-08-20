@@ -1,9 +1,11 @@
-import { ImapSimple, type FetchOptions, type ImapSimpleOptions } from '@n8n/imap';
-import isEmpty from 'lodash/isEmpty';
+import {
+	ImapSimple,
+	parseHeaders,
+	type FetchMessageObject,
+	type FetchQueryObject,
+} from '@n8n/imap';
 import type { Source as ParserSource } from 'mailparser';
 import { simpleParser } from 'mailparser';
-import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
-
 import type {
 	ITriggerFunctions,
 	IBinaryKeyData,
@@ -17,12 +19,13 @@ import type {
 	INodeTypeBaseDescription,
 	INodeTypeDescription,
 	ITriggerResponse,
-	JsonObject,
 } from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
+import { toImapCredentials, toImapFlowOptions } from '../connection-options';
 import { toSearchObject, type SearchCriteria } from '../search-criteria';
 
-export async function parseRawEmail(
+async function parseRawEmail(
 	this: ITriggerFunctions,
 	messageEncoded: ParserSource,
 	dataPropertyNameDownload: string,
@@ -33,29 +36,95 @@ export async function parseRawEmail(
 		headers[header.key] = header.line;
 	}
 
-	// @ts-ignore
-	responseData.headers = headers;
-	// @ts-ignore
-	responseData.headerLines = undefined;
-
 	const binaryData: IBinaryKeyData = {};
-	if (responseData.attachments) {
-		for (let i = 0; i < responseData.attachments.length; i++) {
-			const attachment = responseData.attachments[i];
-			binaryData[`${dataPropertyNameDownload}${i}`] = await this.helpers.prepareBinaryData(
-				attachment.content,
-				attachment.filename,
-				attachment.contentType,
-			);
-		}
-		// @ts-ignore
-		responseData.attachments = undefined;
+	for (const [i, attachment] of (responseData.attachments ?? []).entries()) {
+		binaryData[`${dataPropertyNameDownload}${i}`] = await this.helpers.prepareBinaryData(
+			attachment.content,
+			attachment.filename,
+			attachment.contentType,
+		);
 	}
 
 	return {
-		json: responseData as unknown as IDataObject,
+		json: { ...responseData, headers, headerLines: undefined, attachments: undefined },
 		binary: Object.keys(binaryData).length ? binaryData : undefined,
 	} as INodeExecutionData;
+}
+
+/** Headers an item carries at the top level; every other header goes under `metadata`. */
+const TOP_LEVEL_HEADERS = ['cc', 'date', 'from', 'subject', 'to'];
+
+/** Turns one message into an item, in the shape the chosen format calls for. */
+type ItemBuilder = (message: FetchMessageObject) => Promise<INodeExecutionData | undefined>;
+
+function itemBuilderFor(
+	this: ITriggerFunctions,
+	format: string,
+	imapConnection: ImapSimple,
+): ItemBuilder {
+	const attachmentPrefix = () =>
+		this.getNodeParameter('dataPropertyAttachmentsPrefixName') as string;
+
+	if (format === 'resolved') {
+		const prefix = attachmentPrefix();
+
+		return async (message) => {
+			if (message.source === undefined) {
+				throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
+			}
+			return await parseRawEmail.call(this, message.source, prefix);
+		};
+	}
+
+	if (format === 'simple') {
+		const downloadAttachments = this.getNodeParameter('downloadAttachments') as boolean;
+		const prefix = downloadAttachments ? attachmentPrefix() : '';
+
+		return async (message) => {
+			const json: IDataObject = {
+				textHtml: await imapConnection.downloadText(message, 'html'),
+				textPlain: await imapConnection.downloadText(message, 'plain'),
+				metadata: {} as IDataObject,
+			};
+
+			const headers = message.headers ? parseHeaders(message.headers) : {};
+			for (const [name, values] of Object.entries(headers)) {
+				if (!values.length) continue;
+				if (TOP_LEVEL_HEADERS.includes(name)) json[name] = values[0];
+				else (json.metadata as IDataObject)[name] = values[0];
+			}
+
+			const item: INodeExecutionData = { json };
+
+			if (downloadAttachments) {
+				const attachments = await imapConnection.downloadAttachments(message);
+				const binaries = await Promise.all(
+					attachments.map(
+						async ({ content, filename }) =>
+							await this.helpers.prepareBinaryData(content, filename),
+					),
+				);
+
+				if (binaries.length) {
+					item.binary = Object.fromEntries(binaries.map((binary, i) => [`${prefix}${i}`, binary]));
+				}
+			}
+
+			return item;
+		};
+	}
+
+	if (format === 'raw') {
+		return async (message) => {
+			const raw = message.bodyParts?.get('text')?.toString('utf8');
+			if (raw === undefined) {
+				throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
+			}
+			return { json: { raw } };
+		};
+	}
+
+	return async () => undefined;
 }
 
 /** How often IDLE is broken and restarted, and so the longest a healthy connection stays silent. */
@@ -226,10 +295,15 @@ const versionDescription: INodeTypeDescription = {
 	],
 };
 
-const FETCH_OPTIONS: Record<string, FetchOptions> = {
+/** The IMAP error codes worth reacting to arrive on the Error itself, not in its message. */
+const codeOf = (error: Error) =>
+	'code' in error && typeof error.code === 'string' ? error.code.toUpperCase() : 'UNKNOWN';
+
+/** imapflow answers with the UID whether or not it is asked for, so no entry requests it. */
+const FETCH_QUERY: Record<string, FetchQueryObject> = {
 	resolved: { source: true },
 	simple: { headers: true, bodyStructure: true },
-	raw: { text: true },
+	raw: { bodyParts: ['text'] },
 };
 
 export class EmailReadImapV1 implements INodeType {
@@ -250,26 +324,9 @@ export class EmailReadImapV1 implements INodeType {
 			): Promise<INodeCredentialTestResult> {
 				const credentials = credential.data as ICredentialDataDecryptedObject;
 				try {
-					const config: ImapSimpleOptions = {
-						imap: {
-							user: credentials.user as string,
-							password: credentials.password as string,
-							host: (credentials.host as string).trim(),
-							port: credentials.port as number,
-							tls: credentials.secure as boolean,
-							authTimeout: 20000,
-						},
-					};
-					const tlsOptions: IDataObject = {};
-
-					if (credentials.secure) {
-						tlsOptions.servername = (credentials.host as string).trim();
-					}
-					if (!isEmpty(tlsOptions)) {
-						config.imap.tlsOptions = tlsOptions;
-					}
+					const config = toImapFlowOptions(toImapCredentials(credentials));
 					const connection = await ImapSimple.connect(config);
-					await connection.getBoxes();
+					await connection.list();
 				} catch (error) {
 					return {
 						status: 'Error',
@@ -302,237 +359,114 @@ export class EmailReadImapV1 implements INodeType {
 			searchCriteria: SearchCriteria[],
 		): Promise<INodeExecutionData[]> => {
 			const format = this.getNodeParameter('format', 0) as string;
+			const buildItem = itemBuilderFor.call(this, format, imapConnection);
 
 			const results = await imapConnection.search(
 				toSearchObject(searchCriteria),
-				FETCH_OPTIONS[format] ?? {},
+				FETCH_QUERY[format] ?? {},
 			);
 
 			const newEmails: INodeExecutionData[] = [];
-			let newEmail: INodeExecutionData;
-			let propertyName: string;
 
-			// All properties get by default moved to metadata except the ones
-			// which are defined here which get set on the top level.
-			const topLevelProperties = ['cc', 'date', 'from', 'subject', 'to'];
+			for (const message of results) {
+				const lastMessageUid = staticData.lastMessageUid as number | undefined;
+				if (lastMessageUid !== undefined && message.uid <= lastMessageUid) continue;
 
-			if (format === 'resolved') {
-				const dataPropertyAttachmentsPrefixName = this.getNodeParameter(
-					'dataPropertyAttachmentsPrefixName',
-				) as string;
+				const item = await buildItem(message);
+				if (!item) continue;
 
-				for (const message of results) {
-					if (
-						staticData.lastMessageUid !== undefined &&
-						message.uid <= (staticData.lastMessageUid as number)
-					) {
-						continue;
-					}
-					if (
-						staticData.lastMessageUid === undefined ||
-						(staticData.lastMessageUid as number) < message.uid
-					) {
-						staticData.lastMessageUid = message.uid;
-					}
-					if (message.source === undefined) {
-						throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
-					}
-					const parsedEmail = await parseRawEmail.call(
-						this,
-						message.source,
-						dataPropertyAttachmentsPrefixName,
-					);
-
-					newEmails.push(parsedEmail);
-				}
-			} else if (format === 'simple') {
-				const downloadAttachments = this.getNodeParameter('downloadAttachments') as boolean;
-
-				let dataPropertyAttachmentsPrefixName = '';
-				if (downloadAttachments) {
-					dataPropertyAttachmentsPrefixName = this.getNodeParameter(
-						'dataPropertyAttachmentsPrefixName',
-					) as string;
-				}
-
-				for (const message of results) {
-					if (
-						staticData.lastMessageUid !== undefined &&
-						message.uid <= (staticData.lastMessageUid as number)
-					) {
-						continue;
-					}
-					if (
-						staticData.lastMessageUid === undefined ||
-						(staticData.lastMessageUid as number) < message.uid
-					) {
-						staticData.lastMessageUid = message.uid;
-					}
-					newEmail = {
-						json: {
-							textHtml: await imapConnection.downloadText(message, 'html'),
-							textPlain: await imapConnection.downloadText(message, 'plain'),
-							metadata: {} as IDataObject,
-						},
-					};
-
-					const messageBody = message.headers ?? {};
-					for (propertyName of Object.keys(messageBody)) {
-						if (messageBody[propertyName].length) {
-							if (topLevelProperties.includes(propertyName)) {
-								newEmail.json[propertyName] = messageBody[propertyName][0];
-							} else {
-								(newEmail.json.metadata as IDataObject)[propertyName] =
-									messageBody[propertyName][0];
-							}
-						}
-					}
-
-					if (downloadAttachments) {
-						const attachments = await imapConnection.downloadAttachments(message);
-						const binaries = await Promise.all(
-							attachments.map(
-								async ({ content, filename }) =>
-									await this.helpers.prepareBinaryData(content, filename),
-							),
-						);
-
-						if (binaries.length) {
-							newEmail.binary = {};
-							binaries.forEach((binary, i) => {
-								newEmail.binary![`${dataPropertyAttachmentsPrefixName}${i}`] = binary;
-							});
-						}
-					}
-
-					newEmails.push(newEmail);
-				}
-			} else if (format === 'raw') {
-				for (const message of results) {
-					if (
-						staticData.lastMessageUid !== undefined &&
-						message.uid <= (staticData.lastMessageUid as number)
-					) {
-						continue;
-					}
-					if (
-						staticData.lastMessageUid === undefined ||
-						(staticData.lastMessageUid as number) < message.uid
-					) {
-						staticData.lastMessageUid = message.uid;
-					}
-					if (message.text === undefined) {
-						throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
-					}
-					// Return base64 string
-					newEmail = {
-						json: {
-							raw: message.text,
-						},
-					};
-
-					newEmails.push(newEmail);
-				}
+				staticData.lastMessageUid = message.uid;
+				newEmails.push(item);
 			}
 
 			// only mark messages as seen once processing has finished
-			if (postProcessAction === 'read') {
-				const uidList = results.map((e) => e.uid);
-				if (uidList.length > 0) {
-					await imapConnection.addFlags(uidList, '\\SEEN');
-				}
+			if (postProcessAction === 'read' && results.length > 0) {
+				await imapConnection.addFlags(
+					results.map((message) => message.uid),
+					['\\SEEN'],
+				);
 			}
 			return newEmails;
 		};
 
 		const returnedPromise = this.helpers.createDeferredPromise();
 
+		const openMailbox = async (conn: ImapSimple) => {
+			const { exists } = await conn.openBox(mailbox);
+			// imapflow folds the mailbox's backlog into the SELECT response rather than reporting
+			// it as an arrival, so a reconnect would otherwise never look at what is already there.
+			if (exists > 0) conn.emit('exists', { path: mailbox, count: exists, prevCount: 0 });
+		};
+
 		const establishConnection = async (): Promise<ImapSimple> => {
 			let searchCriteria: SearchCriteria[] = ['UNSEEN'];
 			if (options.customEmailConfig !== undefined) {
 				try {
-					searchCriteria = JSON.parse(options.customEmailConfig as string);
+					searchCriteria = JSON.parse(options.customEmailConfig as string) as SearchCriteria[];
 				} catch (error) {
 					throw new NodeOperationError(this.getNode(), 'Custom email config is not valid JSON.');
 				}
 			}
 
-			const config: ImapSimpleOptions = {
-				imap: {
-					user: credentials.user as string,
-					password: credentials.password as string,
-					host: (credentials.host as string).trim(),
-					port: credentials.port as number,
-					tls: credentials.secure as boolean,
-					authTimeout: 20000,
-					idleInterval: IDLE_INTERVAL,
-				},
-				inactivityTimeout: INACTIVITY_TIMEOUT,
-				onMail: async () => {
-					if (connection) {
-						if (staticData.lastMessageUid !== undefined) {
-							searchCriteria.push(['UID', `${staticData.lastMessageUid as number}:*`]);
-							/**
-							 * A short explanation about UIDs and how they work
-							 * can be found here: https://dev.to/kehers/imap-new-messages-since-last-check-44gm
-							 * TL;DR:
-							 * - You cannot filter using ['UID', 'CURRENT ID + 1:*'] because IMAP
-							 * won't return correct results if current id + 1 does not yet exist.
-							 * - UIDs can change but this is not being treated here.
-							 * If the mailbox is recreated (lets say you remove all emails, remove
-							 * the mail box and create another with same name, UIDs will change)
-							 * - You can check if UIDs changed in the above example
-							 * by checking UIDValidity.
-							 */
-							this.logger.debug('Querying for new messages on node "EmailReadImap"', {
-								searchCriteria,
-							});
-						}
-
-						try {
-							const returnData = await getNewEmails(connection, searchCriteria);
-							if (returnData.length) {
-								this.emit([returnData]);
-							}
-						} catch (error) {
-							this.logger.error('Email Read Imap node encountered an error fetching new emails', {
-								error,
-							});
-							// Wait with resolving till the returnedPromise got resolved, else n8n will be unhappy
-							// if it receives an error before the workflow got activated
-							await returnedPromise.promise.then(() => {
-								this.emitError(error as Error);
-							});
-						}
+			const fetchNewEmails = async () => {
+				if (connection) {
+					if (staticData.lastMessageUid !== undefined) {
+						searchCriteria.push(['UID', `${staticData.lastMessageUid as number}:*`]);
+						/**
+						 * A short explanation about UIDs and how they work
+						 * can be found here: https://dev.to/kehers/imap-new-messages-since-last-check-44gm
+						 * TL;DR:
+						 * - You cannot filter using ['UID', 'CURRENT ID + 1:*'] because IMAP
+						 * won't return correct results if current id + 1 does not yet exist.
+						 * - UIDs can change but this is not being treated here.
+						 * If the mailbox is recreated (lets say you remove all emails, remove
+						 * the mail box and create another with same name, UIDs will change)
+						 * - You can check if UIDs changed in the above example
+						 * by checking UIDValidity.
+						 */
+						this.logger.debug('Querying for new messages on node "EmailReadImap"', {
+							searchCriteria,
+						});
 					}
-				},
+
+					try {
+						const returnData = await getNewEmails(connection, searchCriteria);
+						if (returnData.length) {
+							this.emit([returnData]);
+						}
+					} catch (error) {
+						this.logger.error('Email Read Imap node encountered an error fetching new emails', {
+							error,
+						});
+						// Wait with resolving till the returnedPromise got resolved, else n8n will be unhappy
+						// if it receives an error before the workflow got activated
+						await returnedPromise.promise.then(() => {
+							this.emitError(error as Error);
+						});
+					}
+				}
 			};
 
-			const tlsOptions: IDataObject = {};
-
-			if (options.allowUnauthorizedCerts === true) {
-				tlsOptions.rejectUnauthorized = false;
-			}
-
-			if (credentials.secure) {
-				tlsOptions.servername = (credentials.host as string).trim();
-			}
-
-			if (!isEmpty(tlsOptions)) {
-				config.imap.tlsOptions = tlsOptions;
-			}
+			const config = toImapFlowOptions(
+				toImapCredentials(credentials, options.allowUnauthorizedCerts === true),
+				{ maxIdleTime: IDLE_INTERVAL, socketTimeout: INACTIVITY_TIMEOUT },
+			);
 
 			return await ImapSimple.connect(config).then(async (conn) => {
+				conn.on('exists', ({ count, prevCount }) => {
+					if (count > prevCount) {
+						void fetchNewEmails().catch((error: Error) => conn.emit('error', error));
+					}
+				});
 				conn.on('error', async (error) => {
-					const errorCode =
-						((error as JsonObject).code as string | undefined)?.toUpperCase() ?? 'UNKNOWN';
-					if (['ECONNRESET', 'EPIPE'].includes(errorCode as string)) {
+					const errorCode = codeOf(error);
+					if (['ECONNRESET', 'EPIPE'].includes(errorCode)) {
 						this.logger.debug(`IMAP connection was reset (${errorCode}) - reconnecting.`, {
 							error,
 						});
 						try {
 							connection = await establishConnection();
-							await connection.openBox(mailbox);
+							await openMailbox(connection);
 							return;
 						} catch (e) {
 							this.logger.error('IMAP reconnect did fail', { error: e });
@@ -540,7 +474,7 @@ export class EmailReadImapV1 implements INodeType {
 						}
 					} else {
 						this.logger.error('Email Read Imap node encountered a connection error', { error });
-						this.emitError(error as Error);
+						this.emitError(error);
 					}
 				});
 				return conn;
@@ -549,7 +483,7 @@ export class EmailReadImapV1 implements INodeType {
 
 		connection = await establishConnection();
 
-		await connection.openBox(mailbox);
+		await openMailbox(connection);
 
 		let reconnectionInterval: NodeJS.Timeout | undefined;
 
@@ -559,7 +493,7 @@ export class EmailReadImapV1 implements INodeType {
 					this.logger.debug('Forcing reconnection of IMAP node.');
 					connection.end();
 					connection = await establishConnection();
-					await connection.openBox(mailbox);
+					await openMailbox(connection);
 				},
 				(options.forceReconnect as number) * 1000 * 60,
 			);

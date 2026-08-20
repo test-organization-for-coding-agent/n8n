@@ -1,4 +1,9 @@
-import { type FetchOptions, type ImapSimple, type Message } from '@n8n/imap';
+import {
+	parseHeaders,
+	type FetchMessageObject,
+	type FetchQueryObject,
+	type ImapSimple,
+} from '@n8n/imap';
 import { simpleParser, type Source as ParserSource } from 'mailparser';
 import {
 	type INodeExecutionData,
@@ -11,6 +16,18 @@ import {
 
 import { toSearchObject, type SearchCriteria } from '../search-criteria';
 
+const EMAIL_BATCH_SIZE = 20;
+
+/** imapflow answers with the UID whether or not it is asked for, so no entry requests it. */
+const FETCH_QUERY: Record<string, FetchQueryObject> = {
+	resolved: { source: true },
+	simple: { headers: true, bodyStructure: true },
+	raw: { bodyParts: ['text'] },
+};
+
+/** Headers a `simple` item carries at the top level; every other header goes under `metadata`. */
+const TOP_LEVEL_HEADERS = ['cc', 'date', 'from', 'subject', 'to'];
+
 async function parseRawEmail(
 	this: ITriggerFunctions,
 	messageEncoded: ParserSource,
@@ -18,45 +35,36 @@ async function parseRawEmail(
 ): Promise<INodeExecutionData> {
 	const responseData = await simpleParser(messageEncoded);
 	const headers: IDataObject = {};
-	const additionalData: IDataObject = {};
 
 	for (const header of responseData.headerLines) {
 		headers[header.key] = header.line;
 	}
 
-	additionalData.headers = headers;
-	additionalData.headerLines = undefined;
-
 	const binaryData: IBinaryKeyData = {};
-	if (responseData.attachments) {
-		for (let i = 0; i < responseData.attachments.length; i++) {
-			const attachment = responseData.attachments[i];
-			binaryData[`${dataPropertyNameDownload}${i}`] = await this.helpers.prepareBinaryData(
-				attachment.content,
-				attachment.filename,
-				attachment.contentType,
-			);
-		}
-
-		additionalData.attachments = undefined;
+	for (const [i, attachment] of (responseData.attachments ?? []).entries()) {
+		binaryData[`${dataPropertyNameDownload}${i}`] = await this.helpers.prepareBinaryData(
+			attachment.content,
+			attachment.filename,
+			attachment.contentType,
+		);
 	}
 
-	const json: IDataObject = { ...responseData, ...additionalData };
+	const json: IDataObject = {
+		...responseData,
+		headers,
+		headerLines: undefined,
+		attachments: undefined,
+	};
 
 	return {
 		// v2.2+ deep-serializes the mail so the Date and any other non-JSON values stay JSON-safe
 		json: this.getNode().typeVersion >= 2.2 ? deepCopy(json) : json,
 		binary: Object.keys(binaryData).length ? binaryData : undefined,
-	} as INodeExecutionData;
+	};
 }
 
-const EMAIL_BATCH_SIZE = 20;
-
-const FETCH_OPTIONS: Record<string, FetchOptions> = {
-	resolved: { source: true },
-	simple: { headers: true, bodyStructure: true },
-	raw: { text: true },
-};
+/** Turns one message into an item, or into nothing when it holds no usable mail. */
+type ItemBuilder = (message: FetchMessageObject) => Promise<INodeExecutionData | undefined>;
 
 export async function getNewEmails(
 	this: ITriggerFunctions,
@@ -73,166 +81,48 @@ export async function getNewEmails(
 	},
 ) {
 	const format = this.getNodeParameter('format', 0) as string;
-
-	const fetchOptions = FETCH_OPTIONS[format] ?? {};
-
-	let results: Message[] = [];
-	let maxUid = 0;
-
 	const staticData = this.getWorkflowStaticData('node');
 	const limit = this.getNode().typeVersion >= 2.1 ? EMAIL_BATCH_SIZE : undefined;
 
+	const buildItem = itemBuilderFor.call(this, format, imapConnection);
+
+	let criteria = searchCriteria;
+	let results: FetchMessageObject[] = [];
+	let maxUid = 0;
+
 	do {
 		if (maxUid) {
-			searchCriteria = searchCriteria.filter((criteria: SearchCriteria) => {
-				if (Array.isArray(criteria)) {
-					return !['UID', 'SINCE'].includes(criteria[0]);
-				}
-				return true;
-			});
-
-			searchCriteria.push(['UID', `${maxUid}:*`]);
+			criteria = criteria.filter(
+				(criterion) => !Array.isArray(criterion) || !['UID', 'SINCE'].includes(criterion[0]),
+			);
+			criteria.push(['UID', `${maxUid}:*`]);
 		}
-		results = await imapConnection.search(toSearchObject(searchCriteria), fetchOptions, limit);
+		results = await imapConnection.search(
+			toSearchObject(criteria),
+			FETCH_QUERY[format] ?? {},
+			limit,
+		);
 
 		this.logger.debug(`Process ${results.length} new emails in node "EmailReadImap"`);
 
 		const newEmails: INodeExecutionData[] = [];
 		const processedUids: number[] = [];
-		let newEmail: INodeExecutionData;
-		let propertyName: string;
 
-		// All properties get by default moved to metadata except the ones
-		// which are defined here which get set on the top level.
-		const topLevelProperties = ['cc', 'date', 'from', 'subject', 'to'];
+		for (const message of results) {
+			const lastMessageUid = staticData.lastMessageUid as number | undefined;
+			if (lastMessageUid !== undefined && message.uid <= lastMessageUid) continue;
+			if (message.uid > maxUid) maxUid = message.uid;
 
-		if (format === 'resolved') {
-			const dataPropertyAttachmentsPrefixName = this.getNodeParameter(
-				'dataPropertyAttachmentsPrefixName',
-			) as string;
+			const item = await buildItem(message);
+			if (!item) continue;
 
-			for (const message of results) {
-				const lastMessageUid = this.getWorkflowStaticData('node').lastMessageUid as number;
-				if (lastMessageUid !== undefined && message.uid <= lastMessageUid) {
-					continue;
-				}
-
-				// Track the maximum UID to update staticData later
-				if (message.uid > maxUid) {
-					maxUid = message.uid;
-				}
-				if (message.source === undefined) {
-					throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
-				}
-				const parsedEmail = await parseRawEmail.call(
-					this,
-					message.source,
-					dataPropertyAttachmentsPrefixName,
-				);
-
-				parsedEmail.json.attributes = {
-					uid: message.uid,
-				};
-
-				newEmails.push(parsedEmail);
-				processedUids.push(message.uid);
-			}
-		} else if (format === 'simple') {
-			const downloadAttachments = this.getNodeParameter('downloadAttachments') as boolean;
-
-			let dataPropertyAttachmentsPrefixName = '';
-			if (downloadAttachments) {
-				dataPropertyAttachmentsPrefixName = this.getNodeParameter(
-					'dataPropertyAttachmentsPrefixName',
-				) as string;
-			}
-
-			for (const message of results) {
-				const lastMessageUid = this.getWorkflowStaticData('node').lastMessageUid as number;
-				if (lastMessageUid !== undefined && message.uid <= lastMessageUid) {
-					continue;
-				}
-
-				// Track the maximum UID to update staticData later
-				if (message.uid > maxUid) {
-					maxUid = message.uid;
-				}
-				const messageBody = message.headers;
-
-				if (!messageBody) {
-					this.logger.warn(`Skipping email UID ${message.uid}: HEADER part missing or empty`);
-					continue;
-				}
-
-				newEmail = {
-					json: {
-						textHtml: await imapConnection.downloadText(message, 'html'),
-						textPlain: await imapConnection.downloadText(message, 'plain'),
-						metadata: {} as IDataObject,
-						attributes: {
-							uid: message.uid,
-						} as IDataObject,
-					},
-				};
-
-				for (propertyName of Object.keys(messageBody)) {
-					if (messageBody[propertyName].length) {
-						if (topLevelProperties.includes(propertyName)) {
-							newEmail.json[propertyName] = messageBody[propertyName][0];
-						} else {
-							(newEmail.json.metadata as IDataObject)[propertyName] = messageBody[propertyName][0];
-						}
-					}
-				}
-
-				if (downloadAttachments) {
-					const attachments = await imapConnection.downloadAttachments(message);
-					const binaries = await Promise.all(
-						attachments.map(
-							async ({ content, filename }) =>
-								await this.helpers.prepareBinaryData(content, filename),
-						),
-					);
-
-					if (binaries.length) {
-						newEmail.binary = {};
-						binaries.forEach((binary, i) => {
-							newEmail.binary![`${dataPropertyAttachmentsPrefixName}${i}`] = binary;
-						});
-					}
-				}
-
-				newEmails.push(newEmail);
-				processedUids.push(message.uid);
-			}
-		} else if (format === 'raw') {
-			for (const message of results) {
-				const lastMessageUid = this.getWorkflowStaticData('node').lastMessageUid as number;
-				if (lastMessageUid !== undefined && message.uid <= lastMessageUid) {
-					continue;
-				}
-
-				// Track the maximum UID to update staticData later
-				if (message.uid > maxUid) {
-					maxUid = message.uid;
-				}
-				if (message.text === undefined) {
-					throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
-				}
-				// Return base64 string
-				newEmail = {
-					json: {
-						raw: message.text,
-					},
-				};
-
-				newEmails.push(newEmail);
-				processedUids.push(message.uid);
-			}
+			newEmails.push(item);
+			processedUids.push(message.uid);
 		}
 
+		// only mark messages as seen once processing has finished
 		if (postProcessAction === 'read' && processedUids.length > 0) {
-			await imapConnection.addFlags(processedUids, '\\SEEN');
+			await imapConnection.addFlags(processedUids, ['\\SEEN']);
 		}
 
 		await onEmailBatch(newEmails);
@@ -241,4 +131,82 @@ export async function getNewEmails(
 			staticData.lastMessageUid = maxUid;
 		}
 	} while (results.length >= EMAIL_BATCH_SIZE);
+}
+
+function itemBuilderFor(
+	this: ITriggerFunctions,
+	format: string,
+	imapConnection: ImapSimple,
+): ItemBuilder {
+	const attachmentPrefix = () =>
+		this.getNodeParameter('dataPropertyAttachmentsPrefixName') as string;
+
+	if (format === 'resolved') {
+		const prefix = attachmentPrefix();
+
+		return async (message) => {
+			if (message.source === undefined) {
+				throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
+			}
+			const item = await parseRawEmail.call(this, message.source, prefix);
+			item.json.attributes = { uid: message.uid };
+			return item;
+		};
+	}
+
+	if (format === 'simple') {
+		const downloadAttachments = this.getNodeParameter('downloadAttachments') as boolean;
+		const prefix = downloadAttachments ? attachmentPrefix() : '';
+
+		return async (message) => {
+			const headers = message.headers && parseHeaders(message.headers);
+			if (!headers) {
+				this.logger.warn(`Skipping email UID ${message.uid}: HEADER part missing or empty`);
+				return undefined;
+			}
+
+			const json: IDataObject = {
+				textHtml: await imapConnection.downloadText(message, 'html'),
+				textPlain: await imapConnection.downloadText(message, 'plain'),
+				metadata: {} as IDataObject,
+				attributes: { uid: message.uid },
+			};
+
+			for (const [name, values] of Object.entries(headers)) {
+				if (!values.length) continue;
+				if (TOP_LEVEL_HEADERS.includes(name)) json[name] = values[0];
+				else (json.metadata as IDataObject)[name] = values[0];
+			}
+
+			const item: INodeExecutionData = { json };
+
+			if (downloadAttachments) {
+				const attachments = await imapConnection.downloadAttachments(message);
+				const binaries = await Promise.all(
+					attachments.map(
+						async ({ content, filename }) =>
+							await this.helpers.prepareBinaryData(content, filename),
+					),
+				);
+
+				if (binaries.length) {
+					item.binary = Object.fromEntries(binaries.map((binary, i) => [`${prefix}${i}`, binary]));
+				}
+			}
+
+			return item;
+		};
+	}
+
+	if (format === 'raw') {
+		return async (message) => {
+			const raw = message.bodyParts?.get('text')?.toString('utf8');
+			if (raw === undefined) {
+				throw new NodeOperationError(this.getNode(), 'Email part could not be parsed.');
+			}
+			return { json: { raw } };
+		};
+	}
+
+	return async () => undefined;
 }
