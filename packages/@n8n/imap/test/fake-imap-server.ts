@@ -20,6 +20,9 @@ export class FakeImapServer {
 	/** When true the server reads but never writes. */
 	silent = false;
 
+	/** When true the server accepts IDLE but never sends the `+` continuation that confirms it. */
+	withholdIdleContinuation = false;
+
 	/** Messages the mailbox reports on SELECT. */
 	exists = 0;
 
@@ -68,7 +71,7 @@ export class FakeImapServer {
 						continue;
 					} else if (verb === 'IDLE') {
 						idleTag = tag;
-						write('+ idling');
+						if (!this.withholdIdleContinuation) write('+ idling');
 						continue;
 					}
 

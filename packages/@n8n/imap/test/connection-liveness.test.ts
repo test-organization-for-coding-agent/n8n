@@ -1,4 +1,4 @@
-import { connect, ConnectionLostError } from '../src';
+import { connect } from '../src';
 import { FakeImapServer } from './fake-imap-server';
 
 /**
@@ -7,13 +7,19 @@ import { FakeImapServer } from './fake-imap-server';
  *
  * imapflow detects this, but only because `idleInterval` keeps breaking IDLE:
  * an open IDLE suspends `inactivityTimeout`, so without it a dead connection is
- * indistinguishable from a quiet one. These pin that pairing.
+ * indistinguishable from a quiet one. Detection then costs two timeouts, since
+ * the first is spent on a recovery NOOP.
+ *
+ * Recovery needs the IDLE it interrupts to have been confirmed by the server,
+ * so the connection that never gets its `+` is pinned separately — untreated,
+ * it stalls forever rather than late. That case is covered by patches/imapflow.
  */
 
 const IDLE_INTERVAL = 500;
 const INACTIVITY_TIMEOUT = 1_000;
 
-const BACKSTOP_WINDOW = 1.25 * (IDLE_INTERVAL + INACTIVITY_TIMEOUT);
+/** imapflow spends the first timeout on a recovery NOOP and reports on the second. */
+const DETECTION_WINDOW = 2 * INACTIVITY_TIMEOUT;
 
 type Overrides = {
 	inactivityTimeout?: number;
@@ -52,17 +58,14 @@ function useFakeServer(secure: boolean) {
 	};
 }
 
-const backstopFiresOnSilence = (fake: ReturnType<typeof useFakeServer>) => async () => {
+const reportsSilenceAsAnError = (fake: ReturnType<typeof useFakeServer>) => async () => {
 	const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
 	await connection.openBox('INBOX');
 
 	const errored = new Promise<Error>((resolve) => connection.once('error', resolve));
 	fake.server.silent = true;
 
-	const error = await errored;
-
-	expect(error).toBeInstanceOf(ConnectionLostError);
-	expect(error.message).toContain(`No data received for ${BACKSTOP_WINDOW} ms`);
+	expect(await errored).toMatchObject({ message: 'Socket timeout', code: 'ETIMEOUT' });
 };
 
 describe('unresponsive IMAP connection', () => {
@@ -97,7 +100,17 @@ describe('unresponsive IMAP connection', () => {
 		expect(onBacklog).toEqual([3]);
 	});
 
-	it('reports an error once the server stops responding', backstopFiresOnSilence(fake));
+	it('reports an error once the server stops responding', reportsSilenceAsAnError(fake));
+
+	it('reports an error when the server never confirms the restarted IDLE', async () => {
+		const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
+		await connection.openBox('INBOX');
+
+		const errored = new Promise<Error>((resolve) => connection.once('error', resolve));
+		fake.server.withholdIdleContinuation = true;
+
+		expect(await errored).toMatchObject({ message: 'Socket timeout', code: 'ETIMEOUT' });
+	});
 
 	it('closes the connection once the server stops responding', async () => {
 		const connection = await fake.open({ inactivityTimeout: INACTIVITY_TIMEOUT });
@@ -119,9 +132,9 @@ describe('unresponsive IMAP connection', () => {
 		connection.on('close', () => failures.push('close'));
 
 		const heartbeat = setInterval(() => fake.server.pushUntagged('* OK still here'), 400);
-		// Has to outlast the backstop window, or a backstop that ignored the heartbeat
-		// would not have fired yet either.
-		await new Promise((resolve) => setTimeout(resolve, BACKSTOP_WINDOW + 625));
+		// Has to outlast detection, or a connection that ignored the heartbeat
+		// would not have been reported yet either.
+		await new Promise((resolve) => setTimeout(resolve, DETECTION_WINDOW + 500));
 		clearInterval(heartbeat);
 
 		expect(failures).toEqual([]);
@@ -138,11 +151,10 @@ describe('unresponsive IMAP connection', () => {
 	});
 });
 
-// The only package-specific difference TLS makes is `socketOf()`, which arms the
-// backstop off an `instanceof Socket` check that a TLSSocket has to satisfy. One
-// case that fails if it does not is enough; the rest run over plain TCP.
+// TLS is the transport n8n actually runs on, and the one whose sockets are
+// wrapped rather than raw. One case is enough; the rest run over plain TCP.
 describe('unresponsive IMAP connection over TLS', () => {
 	const fake = useFakeServer(true);
 
-	it('reports an error once the server stops responding', backstopFiresOnSilence(fake));
+	it('reports an error once the server stops responding', reportsSilenceAsAnError(fake));
 });

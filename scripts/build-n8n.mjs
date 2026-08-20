@@ -40,6 +40,7 @@ const PATCHES_TO_KEEP = [
 	'pkce-challenge',
 	'bull',
 	'@confluentinc/kafka-javascript',
+	'imapflow',
 ];
 
 // #endregion ===== Configuration =====

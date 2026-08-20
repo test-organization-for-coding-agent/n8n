@@ -849,6 +849,9 @@ patchedDependencies:
   ics:
     hash: 163587ad2fa9bc787ed09cd5e958eace08b4aa8aaca651869e9434ba674e158d
     path: patches/ics.patch
+  imapflow@1.7.1:
+    hash: 9a2144a656c11ce1dbc8a0400e46e4fb575dc28be8b461e612cecf31be6f8025
+    path: patches/imapflow@1.7.1.patch
   lodash@4.18.1:
     hash: 81ead1b07fc8efda87bd2724dbd876ab49f4a0aa03f96c3770060b2ea47d9e0b
     path: patches/lodash@4.18.1.patch
@@ -2592,7 +2595,7 @@ importers:
     dependencies:
       imapflow:
         specifier: 1.7.1
-        version: 1.7.1
+        version: 1.7.1(patch_hash=9a2144a656c11ce1dbc8a0400e46e4fb575dc28be8b461e612cecf31be6f8025)
       libmime:
         specifier: 5.4.2
         version: 5.4.2
@@ -36188,7 +36191,7 @@ snapshots:
 
   ignore@7.0.5: {}
 
-  imapflow@1.7.1:
+  imapflow@1.7.1(patch_hash=9a2144a656c11ce1dbc8a0400e46e4fb575dc28be8b461e612cecf31be6f8025):
     dependencies:
       '@zone-eu/mailsplit': 5.4.15
       encoding-japanese: 2.2.0
