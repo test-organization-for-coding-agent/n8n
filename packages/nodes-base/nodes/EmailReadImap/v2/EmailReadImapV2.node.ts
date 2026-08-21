@@ -1,6 +1,4 @@
-import type { ICredentialsDataImap } from '@credentials/Imap.credentials';
-import { isCredentialsDataImap } from '@credentials/Imap.credentials';
-import { ImapSimple } from '@n8n/imap';
+import { imapErrorCode, ImapSimple } from '@n8n/imap';
 import { DateTime } from 'luxon';
 import type {
 	ITriggerFunctions,
@@ -14,44 +12,14 @@ import type {
 	ITriggerResponse,
 	INodeExecutionData,
 } from 'n8n-workflow';
-import { NodeConnectionTypes, NodeOperationError, OperationalError } from 'n8n-workflow';
+import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
-import { toImapFlowOptions } from '../connection-options';
+import { isCredentialsDataImap } from '@credentials/Imap.credentials';
+import type { ICredentialsDataImap } from '@credentials/Imap.credentials';
+
+import { toImapCredentials } from '../connection-options';
 import { type SearchCriteria } from '../search-criteria';
 import { getNewEmails } from './utils';
-
-/** After this, a forced reconnect is reported so n8n can re-activate the trigger. */
-const RECONNECT_TIMEOUT = 45_000;
-
-/** How often IDLE is broken and restarted, and so the longest a healthy connection stays silent. */
-const IDLE_INTERVAL = 120_000;
-
-/**
- * How long a silent server is tolerated once IDLE has been broken. imapflow spends the first
- * timeout on a recovery NOOP, so a dead connection is normally reported after two of them.
- */
-const INACTIVITY_TIMEOUT = 120_000;
-
-const withTimeout = async <T>(operation: Promise<T>, ms: number, message: string): Promise<T> => {
-	let timer: NodeJS.Timeout | undefined;
-	try {
-		return await Promise.race([
-			operation,
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new OperationalError(message)), ms);
-			}),
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
-};
-
-/** The IMAP error codes worth reacting to arrive on the Error itself, not in its message. */
-const codeOf = (error: Error) =>
-	'code' in error && typeof error.code === 'string' ? error.code.toUpperCase() : 'UNKNOWN';
-
-const toError = (value: unknown): Error =>
-	value instanceof Error ? value : new Error(String(value));
 
 const versionDescription: INodeTypeDescription = {
 	displayName: 'Email Trigger (IMAP)',
@@ -239,7 +207,7 @@ export class EmailReadImapV2 implements INodeType {
 					const credentials = credential.data as ICredentialsDataImap;
 					let connection: ImapSimple | undefined;
 					try {
-						connection = await ImapSimple.connect(toImapFlowOptions(credentials));
+						connection = await ImapSimple.connect(toImapCredentials(credentials));
 						await connection.list();
 					} catch (error) {
 						return {
@@ -286,11 +254,6 @@ export class EmailReadImapV2 implements INodeType {
 		}
 
 		this.logger.debug('Loaded static data for node "EmailReadImap"', { staticData });
-
-		let connection: ImapSimple;
-		let closeFunctionWasCalled = false;
-		/** Connections the node itself threw away; their `close` is expected, not a failure. */
-		const discardedConnections = new WeakSet<ImapSimple>();
 
 		const returnedPromise = this.helpers.createDeferredPromise();
 
@@ -356,7 +319,7 @@ export class EmailReadImapV2 implements INodeType {
 				this.logger.error('Email Read Imap node encountered an error fetching new emails', {
 					error: error as Error,
 				});
-				if (discardedConnections.has(conn)) return;
+				if (conn.endedByCaller) return;
 				// Wait with resolving till the returnedPromise got resolved, else n8n will be unhappy
 				// if it receives an error before the workflow got activated
 				await returnedPromise.promise.then(() => {
@@ -365,129 +328,50 @@ export class EmailReadImapV2 implements INodeType {
 			}
 		};
 
-		let inFlight: Promise<void> = Promise.resolve();
+		const connection = await ImapSimple.connect(toImapCredentials(credentials), {
+			mailbox,
+			interval:
+				options.forceReconnect === undefined
+					? undefined
+					: (options.forceReconnect as number) * 1000 * 60,
+		});
 
-		const queueFetch = (conn: ImapSimple, numEmails: number) => {
-			const done = inFlight.then(async () => await fetchNewEmails(conn, numEmails));
-			inFlight = done.catch(() => {});
-			void done.catch((error: Error) => conn.emit('error', error));
-		};
+		connection.onArrival(
+			async ({ count, prevCount }) => await fetchNewEmails(connection, count - prevCount),
+		);
 
-		const openMailbox = async (conn: ImapSimple) => {
-			const { exists } = await conn.openBox(mailbox);
-			if (exists > 0) conn.emit('exists', { path: mailbox, count: exists, prevCount: 0 });
-		};
+		connection.onFlags((info) => {
+			this.logger.debug(`Email Read Imap:update ${info.seq}`, { uid: info.uid });
+		});
 
-		const establishConnection = async (): Promise<ImapSimple> => {
-			return await ImapSimple.connect(
-				toImapFlowOptions(credentials, {
-					maxIdleTime: IDLE_INTERVAL,
-					socketTimeout: INACTIVITY_TIMEOUT,
-				}),
-			).then((conn) => {
-				let errorReported = false;
+		connection.onReconnect(() => {
+			this.logger.debug('Email Read Imap: Connection restored');
+		});
 
-				conn.on('exists', ({ count, prevCount }) => {
-					if (count > prevCount) queueFetch(conn, count - prevCount);
-				});
-				conn.on('flags', (info) => {
-					this.logger.debug(`Email Read Imap:update ${info.seq}`, { uid: info.uid });
-				});
-
-				conn.on('close', () => {
-					if (closeFunctionWasCalled) {
-						this.logger.debug('Email Read Imap: Shutting down workflow - connected closed');
-					} else if (discardedConnections.has(conn)) {
-						this.logger.debug('Email Read Imap: Connected closed for forced reconnecting');
-					} else if (!errorReported) {
-						this.logger.error('Email Read Imap: Connected closed unexpectedly');
-						this.emitError(
-							new NodeOperationError(this.getNode(), 'IMAP connection closed unexpectedly', {
-								description:
-									'The IMAP server closed the connection without reporting an error, usually because the server (or a proxy/firewall) periodically closes long-lived connections, or was temporarily unavailable. n8n will automatically retry reactivating the workflow.',
-							}),
-						);
-					}
-					conn.removeAllListeners();
-				});
-				conn.on('error', (error) => {
-					this.logger.debug(`IMAP connection experienced an error: (${codeOf(error)})`, {
-						error,
-					});
-					errorReported = true;
-					this.emitError(error);
-				});
-				return conn;
-			});
-		};
-
-		connection = await establishConnection();
-
-		await openMailbox(connection);
-
-		let reconnectionTimer: NodeJS.Timeout | undefined;
-		let reconnectAttempt = 0;
-
-		/** Never rejects; `end()` is reached even when the server is unresponsive. */
-		const disconnect = async (target: ImapSimple) => {
-			discardedConnections.add(target);
-			try {
-				target.end();
-			} catch (error) {
-				this.logger.warn('Email Read Imap: Could not end the connection cleanly', {
-					error: toError(error),
-				});
-			}
-		};
-
-		const reconnect = async (attempt: number) => {
-			await disconnect(connection);
-			const fresh = await establishConnection();
-			// A timed-out attempt keeps running; its late connection must not replace a newer one.
-			if (attempt !== reconnectAttempt || closeFunctionWasCalled) {
-				await disconnect(fresh);
+		connection.onClose((reason) => {
+			// `error` was already reported through onError; only an unexplained close is news.
+			if (reason !== 'dropped') {
+				this.logger.debug(`Email Read Imap: Connection closed (${reason})`);
 				return;
 			}
-			connection = fresh;
-			await openMailbox(connection);
-		};
+			this.logger.error('Email Read Imap: Connected closed unexpectedly');
+			this.emitError(
+				new NodeOperationError(this.getNode(), 'IMAP connection closed unexpectedly', {
+					description:
+						'The IMAP server closed the connection without reporting an error, usually because the server (or a proxy/firewall) periodically closes long-lived connections, or was temporarily unavailable. n8n will automatically retry reactivating the workflow.',
+				}),
+			);
+		});
 
-		const handleReconnect = async () => {
-			reconnectAttempt += 1;
-			this.logger.debug('Forcing reconnect to IMAP server');
-			try {
-				await withTimeout(
-					reconnect(reconnectAttempt),
-					RECONNECT_TIMEOUT,
-					'Reconnecting to the IMAP server timed out',
-				);
-			} catch (error) {
-				this.logger.error('Email Read Imap: Forced reconnect failed', { error: toError(error) });
-				this.emitError(toError(error));
-			}
-		};
+		connection.onError((error) => {
+			this.logger.debug(`IMAP connection experienced an error: (${imapErrorCode(error)})`, {
+				error,
+			});
+			this.emitError(error);
+		});
 
-		// Rearmed only once an attempt has settled, so a slow or abandoned reconnect
-		// can never stack up behind the next tick.
-		const scheduleForcedReconnect = (interval: number) => {
-			reconnectionTimer = setTimeout(() => {
-				void handleReconnect().then(() => {
-					if (!closeFunctionWasCalled) scheduleForcedReconnect(interval);
-				});
-			}, interval);
-		};
-
-		if (options.forceReconnect !== undefined) {
-			scheduleForcedReconnect((options.forceReconnect as number) * 1000 * 60);
-		}
-
-		// An unreachable mail server must never be able to block deactivation, so
-		// teardown failures are logged instead of thrown.
-		const closeFunction = async () => {
-			closeFunctionWasCalled = true;
-			clearTimeout(reconnectionTimer);
-			await disconnect(connection);
-		};
+		// An unreachable mail server must never be able to block deactivation.
+		const closeFunction = async () => connection.end();
 
 		// Resolve returned-promise so that waiting errors can be emitted
 		returnedPromise.resolve();

@@ -1,9 +1,6 @@
 /* eslint-disable @typescript-eslint/naming-convention -- keys are MIME part numbers */
-import type { ImapSimple } from '@n8n/imap';
 import { EventEmitter } from 'events';
 import { Readable } from 'stream';
-
-export type ImapFlowLike = ConstructorParameters<typeof ImapSimple>[0];
 
 export interface Fixture {
 	uid: number;
@@ -221,6 +218,8 @@ export class FakeImapFlow extends EventEmitter {
 	constructor(private readonly mailbox: Fixture[]) {
 		super();
 	}
+
+	connect = vi.fn(async () => {});
 
 	search = vi.fn(async () => this.mailbox.map((m) => m.uid));
 

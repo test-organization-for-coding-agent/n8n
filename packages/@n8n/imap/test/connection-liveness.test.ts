@@ -43,11 +43,11 @@ function useFakeServer(secure: boolean) {
 				host: '127.0.0.1',
 				port,
 				secure,
-				auth: { user: 'user', pass: 'password' },
-				connectionTimeout: 5_000,
-				greetingTimeout: 5_000,
+				user: 'user',
+				password: 'password',
+				allowUnauthorizedCerts: true,
+				authTimeout: 5_000,
 				maxIdleTime: IDLE_INTERVAL,
-				...(secure ? { tls: { rejectUnauthorized: false, servername: 'localhost' } } : {}),
 				...overrides,
 			}),
 	};
@@ -57,7 +57,7 @@ const reportsSilenceAsAnError = (fake: ReturnType<typeof useFakeServer>) => asyn
 	const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 	await connection.openBox('INBOX');
 
-	const errored = new Promise<Error>((resolve) => connection.once('error', resolve));
+	const errored = new Promise<Error>((resolve) => connection.onError(resolve));
 	fake.server.silent = true;
 
 	expect(await errored).toMatchObject({ message: 'Socket timeout', code: 'ETIMEOUT' });
@@ -80,7 +80,9 @@ describe('unresponsive IMAP connection', () => {
 
 		const connection = await fake.open();
 		const arrivals: number[] = [];
-		connection.on('exists', ({ count }) => arrivals.push(count));
+		connection.onArrival(({ count }) => {
+			arrivals.push(count);
+		});
 
 		const mailbox = await connection.openBox('INBOX');
 		connection.end();
@@ -97,7 +99,7 @@ describe('unresponsive IMAP connection', () => {
 		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
 
-		const errored = new Promise<Error>((resolve) => connection.once('error', resolve));
+		const errored = new Promise<Error>((resolve) => connection.onError(resolve));
 		fake.server.withholdIdleContinuation = true;
 
 		expect(await errored).toMatchObject({ message: 'Socket timeout', code: 'ETIMEOUT' });
@@ -107,8 +109,8 @@ describe('unresponsive IMAP connection', () => {
 		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
 
-		const closed = new Promise<void>((resolve) => connection.once('close', () => resolve()));
-		connection.on('error', () => {});
+		const closed = new Promise<void>((resolve) => connection.onClose(() => resolve()));
+		connection.onError(() => {});
 		fake.server.silent = true;
 
 		await expect(closed).resolves.toBeUndefined();
@@ -119,8 +121,8 @@ describe('unresponsive IMAP connection', () => {
 		await connection.openBox('INBOX');
 
 		const failures: string[] = [];
-		connection.on('error', (e: Error) => failures.push(`error: ${e.message}`));
-		connection.on('close', () => failures.push('close'));
+		connection.onError((e: Error) => failures.push(`error: ${e.message}`));
+		connection.onClose(() => failures.push('close'));
 
 		const heartbeat = setInterval(() => fake.server.pushUntagged('* OK still here'), 400);
 		// Has to outlast detection, or a connection that ignored the heartbeat
@@ -134,7 +136,7 @@ describe('unresponsive IMAP connection', () => {
 	it('rejects a command instead of hanging when the server never answers', async () => {
 		const connection = await fake.open({ socketTimeout: INACTIVITY_TIMEOUT });
 		await connection.openBox('INBOX');
-		connection.on('error', () => {});
+		connection.onError(() => {});
 
 		fake.server.silent = true;
 

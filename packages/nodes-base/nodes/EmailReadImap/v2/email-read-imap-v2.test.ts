@@ -1,4 +1,3 @@
-import { EventEmitter } from 'events';
 import type {
 	ICredentialsDecrypted,
 	ICredentialTestFunctions,
@@ -18,15 +17,47 @@ import { getNewEmails } from './utils';
 
 const { connectMock } = vi.hoisted(() => ({ connectMock: vi.fn() }));
 
-vi.mock('@n8n/imap', () => ({ ImapSimple: { connect: connectMock } }));
+vi.mock('@n8n/imap', async (importOriginal) => ({
+	...(await importOriginal<typeof import('@n8n/imap')>()),
+	ImapSimple: { connect: connectMock },
+}));
 vi.mock('./utils', () => ({ getNewEmails: vi.fn() }));
 
 const fetched = vi.mocked(getNewEmails);
 
-const neverSettles = async <T>(): Promise<T> => await new Promise<T>(() => {});
+/** Stands in for a connection; the real one's own behaviour is covered in @n8n/imap. */
+const createConnection = () => {
+	const handlers: {
+		arrival?: (arrival: { count: number; prevCount: number }) => Promise<void>;
+		error?: (error: Error) => void;
+		close?: (reason: 'ended' | 'error' | 'dropped') => void;
+		reconnect?: () => void;
+		flags?: (event: unknown) => void;
+	} = {};
 
-const createConnection = () =>
-	Object.assign(new EventEmitter(), {
+	return {
+		handlers,
+		endedByCaller: false,
+		onArrival(handler: NonNullable<typeof handlers.arrival>) {
+			handlers.arrival = handler;
+			return this;
+		},
+		onError(handler: NonNullable<typeof handlers.error>) {
+			handlers.error = handler;
+			return this;
+		},
+		onClose(handler: NonNullable<typeof handlers.close>) {
+			handlers.close = handler;
+			return this;
+		},
+		onReconnect(handler: NonNullable<typeof handlers.reconnect>) {
+			handlers.reconnect = handler;
+			return this;
+		},
+		onFlags(handler: NonNullable<typeof handlers.flags>) {
+			handlers.flags = handler;
+			return this;
+		},
 		openBox: vi.fn().mockResolvedValue({}),
 		end: vi.fn(),
 		list: vi.fn().mockResolvedValue([]),
@@ -34,7 +65,12 @@ const createConnection = () =>
 		downloadText: vi.fn(),
 		downloadAttachments: vi.fn(),
 		addFlags: vi.fn().mockResolvedValue(undefined),
-	});
+	};
+};
+
+/** Delivers an arrival the way the connection would, and waits for the handler to finish. */
+const arrive = async (connection: MockConnection, count = 2, prevCount = 1) =>
+	await connection.handlers.arrival?.({ count, prevCount });
 
 type MockConnection = ReturnType<typeof createConnection>;
 
@@ -72,7 +108,7 @@ describe('EmailReadImapV2', () => {
 		description: 'Test',
 	};
 
-	/** Minutes; the node turns this into a setInterval. */
+	/** Minutes; the node turns this into the connection's replace interval. */
 	const FORCE_RECONNECT = 1;
 	const RECONNECT_INTERVAL_MS = FORCE_RECONNECT * 60_000;
 
@@ -109,97 +145,35 @@ describe('EmailReadImapV2', () => {
 		vi.clearAllMocks();
 	});
 
-	// Every test here mocks @n8n/imap wholesale, so nothing else would notice the node
-	// dropping the options that make a wedged connection detectable.
-	it('asks @n8n/imap to watch the connection for inactivity', async () => {
-		connectMock.mockResolvedValueOnce(createConnection());
-
-		await startTrigger();
-
-		expect(connectMock).toHaveBeenCalledWith(
-			expect.objectContaining({
-				socketTimeout: expect.any(Number),
-				maxIdleTime: expect.any(Number),
-			}),
-		);
-	});
-
-	describe('backlog and arrivals', () => {
-		// The mailbox reports what it already holds on SELECT, not as an arrival, so nothing
-		// would look at a backlog if the node only listened for `exists`.
-		it('drains a mailbox that already holds mail when the trigger activates', async () => {
-			const connection = createConnection();
-			connection.openBox.mockResolvedValue({ exists: 3 });
-			connectMock.mockResolvedValueOnce(connection);
-
-			await startTrigger();
-
-			await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
-		});
-
-		it('leaves an empty mailbox alone', async () => {
-			const connection = createConnection();
-			connection.openBox.mockResolvedValue({ exists: 0 });
-			connectMock.mockResolvedValueOnce(connection);
+	describe('arrivals', () => {
+		it('leaves an idle mailbox alone', async () => {
+			connectMock.mockResolvedValueOnce(createConnection());
 
 			await startTrigger();
 
 			expect(fetched).not.toHaveBeenCalled();
 		});
 
-		it('fetches when the server announces an arrival', async () => {
+		it('fetches when the connection reports an arrival', async () => {
 			const connection = createConnection();
 			connectMock.mockResolvedValueOnce(connection);
 			await startTrigger();
 
-			connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+			void arrive(connection, 2, 1);
 
 			await vi.waitFor(() => expect(fetched).toHaveBeenCalled());
-		});
-
-		it('ignores an exists event that only reports expunged messages', async () => {
-			const connection = createConnection();
-			connectMock.mockResolvedValueOnce(connection);
-			await startTrigger();
-
-			connection.emit('exists', { path: 'INBOX', count: 1, prevCount: 3 });
-
-			expect(fetched).not.toHaveBeenCalled();
 		});
 	});
 
 	describe('overlapping arrivals', () => {
-		it('runs one fetch at a time', async () => {
-			const connection = createConnection();
-			connectMock.mockResolvedValueOnce(connection);
-
-			let active = 0;
-			let peak = 0;
-			fetched.mockImplementation(async () => {
-				peak = Math.max(peak, ++active);
-				await new Promise((resolve) => setTimeout(resolve, 50));
-				active--;
-			});
-
-			await startTrigger({});
-			connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
-			connection.emit('exists', { path: 'INBOX', count: 3, prevCount: 2 });
-			await vi.advanceTimersByTimeAsync(500);
-
-			expect(fetched).toHaveBeenCalledTimes(2);
-			expect(peak).toBe(1);
-		});
-
 		it('keeps fetching after one arrival fails', async () => {
 			const connection = createConnection();
 			connectMock.mockResolvedValueOnce(connection);
-			fetched.mockRejectedValueOnce(new Error('NO [SERVERBUG]')).mockResolvedValue(undefined);
+			fetched.mockRejectedValueOnce(new Error('fetch blew up'));
 
 			await startTrigger({});
-			connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
-			await vi.advanceTimersByTimeAsync(100);
-			connection.emit('exists', { path: 'INBOX', count: 3, prevCount: 2 });
-			await vi.advanceTimersByTimeAsync(100);
+			await arrive(connection, 2, 1).catch(() => {});
+			await arrive(connection, 3, 2);
 
 			expect(fetched).toHaveBeenCalledTimes(2);
 		});
@@ -220,7 +194,7 @@ describe('EmailReadImapV2', () => {
 			await startTrigger({ trackLastMessageId: true });
 
 			for (let i = 0; i < 11; i++) {
-				connection.emit('exists', { path: 'INBOX', count: 2, prevCount: 1 });
+				void arrive(connection, 2, 1);
 				await vi.waitFor(() => expect(criteriaPerFetch).toHaveLength(i + 1));
 			}
 
@@ -236,7 +210,7 @@ describe('EmailReadImapV2', () => {
 			await startTrigger();
 
 			const error = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
-			connection.emit('error', error);
+			connection.handlers.error?.(error);
 
 			expect(triggerFunctions.emitError).toHaveBeenCalledWith(error);
 		});
@@ -246,7 +220,7 @@ describe('EmailReadImapV2', () => {
 			connectMock.mockResolvedValueOnce(connection);
 			await startTrigger();
 
-			connection.emit('close', false);
+			connection.handlers.close?.('dropped');
 
 			const emitted = (triggerFunctions.emitError as Mock).mock.calls[0][0] as NodeOperationError;
 			expect(emitted).toBeInstanceOf(NodeOperationError);
@@ -259,76 +233,45 @@ describe('EmailReadImapV2', () => {
 			connectMock.mockResolvedValueOnce(connection);
 			await startTrigger();
 
-			connection.emit('error', new Error('read ECONNRESET'));
-			connection.emit('close', true);
+			connection.handlers.error?.(new Error('read ECONNRESET'));
+			connection.handlers.close?.('error');
 
 			expect(triggerFunctions.emitError).toHaveBeenCalledTimes(1);
 		});
+	});
 
-		it('stops listening once the connection is gone', async () => {
+	// Reconnecting itself belongs to @n8n/imap and is covered there; the node only asks for it.
+	describe('reconnection', () => {
+		it('asks the connection to watch the mailbox and hold it open', async () => {
+			connectMock.mockResolvedValueOnce(createConnection());
+
+			await startTrigger();
+
+			expect(connectMock).toHaveBeenCalledWith(expect.objectContaining({ host: 'imap.test.com' }), {
+				mailbox: 'INBOX',
+				interval: RECONNECT_INTERVAL_MS,
+			});
+		});
+
+		it('leaves the interval unset when forced reconnect is off', async () => {
+			connectMock.mockResolvedValueOnce(createConnection());
+
+			await startTrigger({ forceReconnect: undefined });
+
+			expect(connectMock).toHaveBeenCalledWith(expect.anything(), {
+				mailbox: 'INBOX',
+				interval: undefined,
+			});
+		});
+
+		it('logs a restored connection without troubling the error workflow', async () => {
 			const connection = createConnection();
 			connectMock.mockResolvedValueOnce(connection);
 			await startTrigger();
 
-			expect(connection.listenerCount('close')).toBeGreaterThanOrEqual(1);
-			expect(connection.listenerCount('error')).toBeGreaterThanOrEqual(1);
+			connection.handlers.reconnect?.();
 
-			connection.emit('error', new Error('read ECONNRESET'));
-			connection.emit('close', true);
-
-			expect(connection.listenerCount('close')).toBe(0);
-			expect(connection.listenerCount('error')).toBe(0);
-		});
-	});
-
-	describe('forced reconnect against an unresponsive socket', () => {
-		it('replaces the connection even when ending the dead one throws', async () => {
-			const dead = createConnection();
-			dead.end.mockImplementation(() => {
-				throw new Error('connection already ended');
-			});
-			const fresh = createConnection();
-			connectMock.mockResolvedValueOnce(dead).mockResolvedValueOnce(fresh);
-
-			await startTrigger();
-			await vi.advanceTimersByTimeAsync(RECONNECT_INTERVAL_MS + 1_000);
-
-			expect(dead.end).toHaveBeenCalled();
-			expect(connectMock).toHaveBeenCalledTimes(2);
-			expect(fresh.openBox).toHaveBeenCalledWith('INBOX');
-		});
-
-		it('reports the failure to the error workflow when re-establishing fails', async () => {
-			const dead = createConnection();
-			connectMock
-				.mockResolvedValueOnce(dead)
-				.mockRejectedValueOnce(new Error('getaddrinfo ENOTFOUND imap.test.com'));
-
-			await startTrigger();
-			await vi.advanceTimersByTimeAsync(RECONNECT_INTERVAL_MS + 60_000);
-
-			expect(triggerFunctions.emitError).toHaveBeenCalledWith(
-				expect.objectContaining({ message: expect.stringContaining('ENOTFOUND') }),
-			);
-		});
-
-		it('reports a stuck reconnect once, and stays quiet about the connection it discarded', async () => {
-			const dead = createConnection();
-			connectMock.mockResolvedValueOnce(dead).mockImplementation(neverSettles);
-
-			await startTrigger();
-			await vi.advanceTimersByTimeAsync(RECONNECT_INTERVAL_MS + 60_000);
-
-			expect(triggerFunctions.emitError).toHaveBeenCalledTimes(1);
-			expect(triggerFunctions.emitError).toHaveBeenCalledWith(
-				expect.objectContaining({ message: 'Reconnecting to the IMAP server timed out' }),
-			);
-
-			// The node tore this one down itself, so its close is expected rather than a failure
-			dead.emit('close', false);
-			await vi.advanceTimersByTimeAsync(60_000);
-
-			expect(triggerFunctions.emitError).toHaveBeenCalledTimes(1);
+			expect(triggerFunctions.emitError).not.toHaveBeenCalled();
 		});
 	});
 

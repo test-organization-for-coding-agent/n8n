@@ -131,6 +131,8 @@ const toObject = (key: string, args: unknown[]): SearchObject => {
 		return buildDate(toDate(key, args[0]));
 	}
 
+	// imapflow drops KEYWORD and UNKEYWORD without a word unless the mailbox reports the flag in
+	// PERMANENTFLAGS (or advertises `\*`), which widens the search — nothing here can detect that.
 	const buildKeyword = KEYWORD_KEYS[upper];
 	if (buildKeyword) {
 		requireArgs(key, args, 1);

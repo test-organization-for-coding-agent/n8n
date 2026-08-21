@@ -1,17 +1,14 @@
 /* eslint-disable @typescript-eslint/naming-convention -- keys are wire header names */
-import { ImapSimple } from '@n8n/imap';
-import { EventEmitter } from 'events';
+import { ImapSimple, type ImapTransport } from '@n8n/imap';
 import type {
 	IBinaryData,
-	ICredentialsDecrypted,
-	ICredentialTestFunctions,
 	IDataObject,
 	INode,
 	INodeTypeBaseDescription,
 	ITriggerFunctions,
 } from 'n8n-workflow';
 import type { Readable } from 'stream';
-import { mock, mockDeep } from 'vitest-mock-extended';
+import { mockDeep } from 'vitest-mock-extended';
 
 import type { ICredentialsDataImap } from '@credentials/Imap.credentials';
 
@@ -23,7 +20,6 @@ import {
 	PLAIN_ONLY,
 	WITH_ATTACHMENTS,
 	type Fixture,
-	type ImapFlowLike,
 } from '../test/fake-imap-flow';
 
 /**
@@ -54,7 +50,10 @@ const run = async (
 	const client = new FakeImapFlow(mailbox);
 	const connect = vi
 		.spyOn(ImapSimple, 'connect')
-		.mockImplementation(async () => new ImapSimple(client as unknown as ImapFlowLike));
+		.mockImplementation(
+			async (_options, reconnect) =>
+				await ImapSimple.connectWith(() => client as unknown as ImapTransport, reconnect),
+		);
 
 	const trigger = mockDeep<ITriggerFunctions>();
 	trigger.getCredentials.mockResolvedValue(credentials as unknown as IDataObject);

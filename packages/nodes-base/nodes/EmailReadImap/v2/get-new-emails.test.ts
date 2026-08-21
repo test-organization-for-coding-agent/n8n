@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/naming-convention -- keys are wire header names */
-import { ImapSimple } from '@n8n/imap';
+import { ImapSimple, type ImapTransport } from '@n8n/imap';
 import type {
 	IBinaryData,
 	IDataObject,
@@ -18,7 +18,6 @@ import {
 	PLAIN_ONLY,
 	WITH_ATTACHMENTS,
 	type Fixture,
-	type ImapFlowLike,
 } from '../test/fake-imap-flow';
 
 interface Params {
@@ -30,7 +29,7 @@ interface Params {
 /** Drives the real ImapSimple, so MIME-part selection, attachment naming and header parsing are live. */
 const run = async (mailbox: Fixture[], params: Params, postProcessAction = 'nothing') => {
 	const client = new FakeImapFlow(mailbox);
-	const connection = new ImapSimple(client as unknown as ImapFlowLike);
+	const connection = await ImapSimple.connectWith(() => client as unknown as ImapTransport);
 
 	const trigger = mockDeep<ITriggerFunctions>();
 	trigger.getNode.mockReturnValue({ typeVersion: params.typeVersion ?? 2.2 } as INode);
