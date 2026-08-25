@@ -238,7 +238,19 @@ export class Start extends BaseCommand<z.infer<typeof flagsSchema>> {
 		if (this.globalConfig.executions.mode === 'regular') {
 			this.instanceSettings.markAsLeader();
 		} else {
-			await this.initOrchestration();
+			// Register multi-main event handlers before orchestration init so they
+			// are ready to catch leadership transitions that may occur during init.
+			if (isMultiMainEnabled) {
+				const multiMainSetup = Container.get(MultiMainSetup);
+				multiMainSetup.registerEventHandlers();
+				await this.initOrchestration();
+				// Reconcile leadership state after orchestration init. If this instance
+				// became leader during init, but handlers (e.g. License) weren't attached
+				// until after the event fired, re-emit the event for newly-attached handlers.
+				multiMainSetup.reconcileLeadershipState();
+			} else {
+				await this.initOrchestration();
+			}
 		}
 
 		await Container.get(JwtService).initialize(Container.get(DeploymentKeyRepository));
@@ -292,10 +304,6 @@ export class Start extends BaseCommand<z.infer<typeof flagsSchema>> {
 		// Initialize auth handler registry after modules are loaded
 		const { AuthHandlerRegistry } = await import('@/auth/auth-handler.registry.js');
 		await Container.get(AuthHandlerRegistry).init();
-
-		if (this.instanceSettings.isMultiMain) {
-			Container.get(MultiMainSetup).registerEventHandlers();
-		}
 
 		await this.executionContextHookRegistry.init();
 		await Container.get(LoadNodesAndCredentials).postProcessLoaders();

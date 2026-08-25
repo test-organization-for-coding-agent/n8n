@@ -125,6 +125,13 @@ export class License implements LicenseProvider {
 
 			await this.manager.initialize();
 
+			// Reconcile auto-renewal state: if this instance became leader before the license
+			// was initialized, the @OnLeaderTakeover() handler may have been missed. Ensure
+			// auto-renewal is enabled if the instance is currently leader.
+			if (this.instanceSettings.isLeader) {
+				this.enableAutoRenewals();
+			}
+
 			this.logger.debug('License initialized');
 		} catch (error: unknown) {
 			if (error instanceof Error) {

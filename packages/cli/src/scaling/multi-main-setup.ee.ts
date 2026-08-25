@@ -88,6 +88,18 @@ export class MultiMainSetup extends TypedEmitter<MultiMainEvents> {
 
 	registerEventHandlers() {
 		this.metadata.subscribe((handler) => this.attachHandler(handler));
+		// Reconcile leadership state: if the instance is already leader, invoke
+		// handlers that may have fired before registration was complete.
+		this.reconcileLeadershipState();
+	}
+
+	reconcileLeadershipState() {
+		if (this.instanceSettings.isLeader) {
+			// The instance became leader before handlers were registered, so the
+			// 'leader-takeover' event was emitted but had no listeners. Emit it again
+			// now that handlers are registered.
+			this.emit('leader-takeover');
+		}
 	}
 
 	private attachHandler({ eventHandlerClass, methodName, eventName }: MultiMainEventHandler) {
