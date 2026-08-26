@@ -35,10 +35,16 @@ export class BrowserLocalMcpServer implements LocalMcpServer {
 		private readonly logger: Logger,
 	) {
 		for (const tool of toolkit.tools) {
+			const inputSchemaWithDraft07 = zodToJsonSchema(tool.inputSchema);
+			// Replace draft-07 schema marker with 2020-12 for Claude Desktop compatibility
+			const inputSchema = {
+				...inputSchemaWithDraft07,
+				$schema: 'http://json-schema.org/2020-12/schema#',
+			};
 			const candidate = {
 				name: tool.name,
 				description: tool.description,
-				inputSchema: zodToJsonSchema(tool.inputSchema),
+				inputSchema,
 				annotations: { category: 'browser' },
 			};
 			const parsed = mcpToolSchema.safeParse(candidate);

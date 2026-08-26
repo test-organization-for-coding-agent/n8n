@@ -7,9 +7,13 @@ export const AGENT_BUILDER_REFERENCE_URI = 'n8n://agents/reference';
 // never part of the editable draft config the model reads and writes.
 const EditableAgentJsonConfigSchema = AgentJsonConfigBaseSchema.omit({ integrations: true });
 
-export const AGENT_CONFIG_JSON_SCHEMA = zodToJsonSchema(EditableAgentJsonConfigSchema, {
-	name: 'AgentJsonConfig',
-});
+export const AGENT_CONFIG_JSON_SCHEMA = (() => {
+	const schema = zodToJsonSchema(EditableAgentJsonConfigSchema, {
+		name: 'AgentJsonConfig',
+	});
+	// Replace draft-07 schema marker with 2020-12 for Claude Desktop compatibility
+	return { ...schema, $schema: 'http://json-schema.org/2020-12/schema#' };
+})();
 
 export const AGENT_BUILDER_GUIDE = `# n8n Agent management
 

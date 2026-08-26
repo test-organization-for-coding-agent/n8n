@@ -18,9 +18,11 @@ export function shapeToStandardSchema<Shape extends z.ZodRawShape>(
 > {
 	const schema = z.object(shape);
 	const jsonSchema: Record<string, unknown> = { ...zodToJsonSchema(schema) };
-	// zod-to-json-schema stamps a $schema draft marker; the SDK emits schemas
-	// without one, and clients treat its presence inconsistently.
-	delete jsonSchema.$schema;
+	// zod-to-json-schema stamps a $schema draft-07 marker, but Claude Desktop
+	// 1.30096+ uses a strict 2020-12 validator. Replace the draft-07 marker with
+	// the 2020-12 URI to ensure schemas are accepted by Claude Desktop and other
+	// strict validators.
+	jsonSchema.$schema = 'http://json-schema.org/2020-12/schema#';
 
 	return {
 		'~standard': {

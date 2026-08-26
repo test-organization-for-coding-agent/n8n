@@ -132,7 +132,11 @@ function integrationsChanged(current: AgentJsonConfig, next: unknown): boolean {
 	);
 }
 
-const TELEGRAM_SETTINGS_JSON_SCHEMA = zodToJsonSchema(AgentTelegramSettingsSchema);
+const TELEGRAM_SETTINGS_JSON_SCHEMA = (() => {
+	const schema = zodToJsonSchema(AgentTelegramSettingsSchema);
+	// Replace draft-07 schema marker with 2020-12 for Claude Desktop compatibility
+	return { ...schema, $schema: 'http://json-schema.org/2020-12/schema#' };
+})();
 
 const httpUrlSchema = z
 	.string()
