@@ -11,6 +11,7 @@ import { NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
 import { getSessionId } from '@utils/helpers';
 import { logWrapper, getConnectionHintNoticeField } from '@n8n/ai-utilities';
+import { sanitizeMongoError } from 'n8n-nodes-base/dist/nodes/MongoDb/GenericFunctions';
 
 import {
 	sessionIdOption,
@@ -108,6 +109,15 @@ export class MemoryMongoDbChat implements INodeType {
 		} else {
 			// Build connection string from individual fields
 			const host = credentials.host;
+
+			// Validate host field before using it
+			if (!host || host.trim().length === 0) {
+				throw new NodeOperationError(
+					this.getNode(),
+					'MongoDB host is required for database connection',
+				);
+			}
+
 			const port = credentials.port;
 			const user = credentials.user ? encodeURIComponent(credentials.user) : '';
 			const password = credentials.password ? encodeURIComponent(credentials.password) : '';
@@ -165,7 +175,8 @@ export class MemoryMongoDbChat implements INodeType {
 			};
 		} catch (error) {
 			void client.close();
-			throw new NodeOperationError(this.getNode(), `MongoDB connection error: ${error.message}`);
+			const sanitizedMessage = sanitizeMongoError((error as Error).message);
+			throw new NodeOperationError(this.getNode(), `MongoDB connection error: ${sanitizedMessage}`);
 		}
 	}
 }

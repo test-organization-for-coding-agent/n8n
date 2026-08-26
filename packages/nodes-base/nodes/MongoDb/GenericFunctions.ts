@@ -21,11 +21,22 @@ import type {
 } from './mongoDb.types';
 
 /**
+ * Sanitize MongoDB error messages to remove embedded credentials.
+ * Removes username:password@ portion from MongoDB URIs (both mongodb:// and mongodb+srv://)
+ */
+export function sanitizeMongoError(errorMessage: string): string {
+	return errorMessage.replace(/mongodb(\+srv)?:\/\/[^:\s]+:[^@\s]+@/gi, 'mongodb$1://[REDACTED]@');
+}
+
+/**
  * Standard way of building the MongoDB connection string, unless overridden with a provided string
  *
  * @param {ICredentialDataDecryptedObject} credentials MongoDB credentials to use, unless conn string is overridden
  */
 export function buildParameterizedConnString(credentials: IMongoParametricCredentials): string {
+	if (!credentials.host || credentials.host.trim().length === 0) {
+		throw new Error('MongoDB host is required for database connection');
+	}
 	if (credentials.port) {
 		return `mongodb://${credentials.user}:${credentials.password}@${credentials.host}:${credentials.port}`;
 	} else {
@@ -60,6 +71,11 @@ export function buildMongoConnectionParams(
 			);
 		}
 	} else {
+		// Validate host field for parametric credentials
+		const parametricCreds = credentials as IMongoParametricCredentials;
+		if (!parametricCreds.host || parametricCreds.host.trim().length === 0) {
+			throw new NodeOperationError(node, 'MongoDB host is required for database connection');
+		}
 		return {
 			connectionString: buildParameterizedConnString(credentials),
 			database: sanitizedDbName,

@@ -11,7 +11,10 @@ import {
 } from 'n8n-workflow';
 import { metadataFilterField, createVectorStoreNode } from '@n8n/ai-utilities';
 
-import { validateAndResolveMongoCredentials } from 'n8n-nodes-base/dist/nodes/MongoDb/GenericFunctions';
+import {
+	validateAndResolveMongoCredentials,
+	sanitizeMongoError,
+} from 'n8n-nodes-base/dist/nodes/MongoDb/GenericFunctions';
 
 /**
  * Constants for the name of the credentials and Node parameters.
@@ -207,7 +210,8 @@ export async function getCollections(this: ILoadOptionsFunctions) {
 
 		return { results };
 	} catch (error) {
-		throw new NodeOperationError(this.getNode(), `Error: ${error.message}`);
+		const sanitizedMessage = sanitizeMongoError((error as Error).message);
+		throw new NodeOperationError(this.getNode(), `Error: ${sanitizedMessage}`);
 	} finally {
 		void client.close().catch(() => {});
 	}
@@ -356,7 +360,8 @@ export class VectorStoreMongoDBAtlas extends createVectorStoreNode({
 			if (error instanceof NodeOperationError) {
 				throw error;
 			}
-			throw new NodeOperationError(context.getNode(), `Error: ${error.message}`, {
+			const sanitizedMessage = sanitizeMongoError((error as Error).message);
+			throw new NodeOperationError(context.getNode(), `Error: ${sanitizedMessage}`, {
 				itemIndex,
 				description: 'Please check your MongoDB Atlas connection details',
 			});
@@ -384,7 +389,8 @@ export class VectorStoreMongoDBAtlas extends createVectorStoreNode({
 				embeddingKey: embeddingFieldName, // Field containing embeddings
 			});
 		} catch (error) {
-			throw new NodeOperationError(context.getNode(), `Error: ${error.message}`, {
+			const sanitizedMessage = sanitizeMongoError((error as Error).message);
+			throw new NodeOperationError(context.getNode(), `Error: ${sanitizedMessage}`, {
 				itemIndex,
 				description: 'Please check your MongoDB Atlas connection details',
 			});

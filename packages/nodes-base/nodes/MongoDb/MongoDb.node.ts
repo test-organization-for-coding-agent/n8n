@@ -25,6 +25,7 @@ import {
 	parseAndResolveQueryParameters,
 	prepareFields,
 	prepareItems,
+	sanitizeMongoError,
 	serializeMongoItems,
 	stringifyObjectIDs,
 	validateAndResolveMongoCredentials,
@@ -90,9 +91,10 @@ export class MongoDb implements INodeType {
 					}
 					await client.close();
 				} catch (error) {
+					const sanitizedMessage = sanitizeMongoError((error as Error).message);
 					return {
 						status: 'Error',
-						message: (error as Error).message,
+						message: sanitizedMessage,
 					};
 				}
 				return {
@@ -150,7 +152,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
@@ -180,7 +182,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
@@ -241,7 +243,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
@@ -301,7 +303,7 @@ export class MongoDb implements INodeType {
 						} catch (error) {
 							if (this.continueOnFail()) {
 								returnData.push({
-									json: { error: (error as JsonObject).message },
+									json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 									pairedItem: { item: i },
 								});
 								continue;
@@ -348,7 +350,7 @@ export class MongoDb implements INodeType {
 								.findOneAndReplace(filter, item, updateOptions as FindOneAndReplaceOptions);
 						} catch (error) {
 							if (this.continueOnFail()) {
-								item.json = { error: (error as JsonObject).message };
+								item.json = { error: sanitizeMongoError((error as JsonObject).message as string) };
 								continue;
 							}
 							throw error;
@@ -413,7 +415,7 @@ export class MongoDb implements INodeType {
 						} catch (error) {
 							if (this.continueOnFail()) {
 								returnData.push({
-									json: { error: (error as JsonObject).message },
+									json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 									pairedItem: { item: i },
 								});
 								continue;
@@ -461,7 +463,7 @@ export class MongoDb implements INodeType {
 								.findOneAndUpdate(filter, { $set: item }, updateOptions as FindOneAndUpdateOptions);
 						} catch (error) {
 							if (this.continueOnFail()) {
-								item.json = { error: (error as JsonObject).message };
+								item.json = { error: sanitizeMongoError((error as JsonObject).message as string) };
 								continue;
 							}
 							throw error;
@@ -510,7 +512,7 @@ export class MongoDb implements INodeType {
 						} catch (error) {
 							if (this.continueOnFail()) {
 								returnData.push({
-									json: { error: (error as JsonObject).message },
+									json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 									pairedItem: { item: i },
 								});
 							} else {
@@ -537,7 +539,7 @@ export class MongoDb implements INodeType {
 							if (this.continueOnFail()) {
 								for (const g of groupItems) {
 									returnData.push({
-										json: { error: (error as JsonObject).message },
+										json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 										pairedItem: { item: g.originalIndex },
 									});
 								}
@@ -588,7 +590,9 @@ export class MongoDb implements INodeType {
 						}
 					} catch (error) {
 						if (this.continueOnFail()) {
-							responseData = [{ error: (error as JsonObject).message }];
+							responseData = [
+								{ error: sanitizeMongoError((error as JsonObject).message as string) },
+							];
 						} else {
 							throw error;
 						}
@@ -652,7 +656,7 @@ export class MongoDb implements INodeType {
 						} catch (error) {
 							if (this.continueOnFail()) {
 								returnData.push({
-									json: { error: (error as JsonObject).message },
+									json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 									pairedItem: { item: i },
 								});
 								continue;
@@ -700,7 +704,7 @@ export class MongoDb implements INodeType {
 								.updateOne(filter, { $set: item }, updateOptions as UpdateOptions);
 						} catch (error) {
 							if (this.continueOnFail()) {
-								item.json = { error: (error as JsonObject).message };
+								item.json = { error: sanitizeMongoError((error as JsonObject).message as string) };
 								continue;
 							}
 							throw error;
@@ -736,7 +740,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
@@ -762,7 +766,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
@@ -795,7 +799,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
@@ -823,7 +827,7 @@ export class MongoDb implements INodeType {
 					} catch (error) {
 						if (this.continueOnFail()) {
 							returnData.push({
-								json: { error: (error as JsonObject).message },
+								json: { error: sanitizeMongoError((error as JsonObject).message as string) },
 								pairedItem: fallbackPairedItems ?? [{ item: i }],
 							});
 							continue;
