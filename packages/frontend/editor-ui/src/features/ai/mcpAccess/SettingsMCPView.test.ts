@@ -158,7 +158,9 @@ describe('SettingsMCPView', () => {
 			expect(queryByTestId('mcp-clients-empty')).not.toBeInTheDocument();
 			const row = getByTestId('mcp-clients-view-all-row');
 			expect(row).toBeVisible();
-			expect(row).toHaveTextContent('0');
+			await waitFor(() => {
+				expect(row).toHaveTextContent('0');
+			});
 		});
 
 		it('should navigate to the connected clients page from the view-all row', async () => {
