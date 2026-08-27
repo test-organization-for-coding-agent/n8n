@@ -132,6 +132,17 @@ describe('MultiMainSetup', () => {
 			expect(early.takeover).toHaveBeenCalledTimes(1);
 			expect(late.takeover).toHaveBeenCalledTimes(1);
 		});
+
+		it('replays takeover when already leader at registration', () => {
+			const early = Container.get(EarlyHandler);
+			instanceSettings.markAsLeader();
+
+			metadata.register(handlerFor(EarlyHandler));
+
+			multiMainSetup.registerEventHandlers();
+
+			expect(early.takeover).toHaveBeenCalledTimes(1);
+		});
 	});
 
 	describe('checkLeader (leader path)', () => {
