@@ -8,10 +8,10 @@ describe('shapeToStandardSchema', () => {
 		limit: z.number().int().min(1),
 	});
 
-	it('advertises the shape as JSON Schema without a $schema marker', () => {
+	it('advertises the shape as JSON Schema 2020-12', () => {
 		const json = schema['~standard'].jsonSchema.input({ target: 'draft-2020-12' });
 
-		expect(json.$schema).toBeUndefined();
+		expect(json.$schema).toBe('https://json-schema.org/draft/2020-12/schema');
 		expect(json).toMatchObject({
 			type: 'object',
 			properties: {

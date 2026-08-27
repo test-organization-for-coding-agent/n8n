@@ -111,6 +111,11 @@ check only when preparing the final PR. When your changes affect type
 definitions, interfaces in `@n8n/api-types`, or cross-package dependencies,
 build the system before running lint and typecheck.
 
+## MCP Tool Schemas
+
+- MCP tool schemas emitted via `shapeToStandardSchema` now declare JSON Schema 2020-12 (`https://json-schema.org/draft/2020-12/schema`) to keep Claude MCP clients from rejecting draft-07 output schemas.
+
+
 ## Architecture Overview
 
 **Monorepo Structure:** pnpm workspaces with Turbo build orchestration
