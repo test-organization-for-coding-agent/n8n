@@ -17,10 +17,10 @@ export function shapeToStandardSchema<Shape extends z.ZodRawShape>(
 	z.objectOutputType<Shape, z.ZodTypeAny>
 > {
 	const schema = z.object(shape);
-	const jsonSchema: Record<string, unknown> = { ...zodToJsonSchema(schema) };
-	// zod-to-json-schema stamps a $schema draft marker; the SDK emits schemas
-	// without one, and clients treat its presence inconsistently.
-	delete jsonSchema.$schema;
+	const jsonSchema: Record<string, unknown> = {
+		...zodToJsonSchema(schema, { target: 'jsonSchema2019-09' }),
+	};
+	jsonSchema.$schema = 'https://json-schema.org/draft/2020-12/schema';
 
 	return {
 		'~standard': {
