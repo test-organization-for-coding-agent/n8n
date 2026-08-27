@@ -54,7 +54,12 @@ const canManageMcpInstance = computed(() =>
 );
 const canToggleMCP = computed(() => canManageMcpInstance.value && !mcpStore.mcpManagedByEnv);
 
-const exposedWorkflowsCount = ref(0);
+type CountState = 'idle' | 'loading' | 'ready' | 'error';
+
+const exposedWorkflowsCount = ref<number | null>(null);
+const exposedWorkflowsState = ref<CountState>('idle');
+const connectedClientsTotal = ref<number | null>(null);
+const connectedClientsState = ref<CountState>('idle');
 
 const showCallbackUrlsDialog = ref(false);
 const savingCallbackUrls = ref(false);
@@ -71,12 +76,15 @@ const instanceCapacityNoticeContent = computed(() => {
 	});
 });
 
-const workflowsExposedValue = computed(() =>
-	i18n.baseText('settings.mcp.workflowsExposed.count', {
+const workflowsExposedValue = computed(() => {
+	if (exposedWorkflowsState.value !== 'ready' || exposedWorkflowsCount.value === null) {
+		return '—';
+	}
+	return i18n.baseText('settings.mcp.workflowsExposed.count', {
 		adjustToNumber: exposedWorkflowsCount.value,
 		interpolate: { count: String(exposedWorkflowsCount.value) },
-	}),
-);
+	});
+});
 
 const exposedAgentsCount = ref(0);
 
@@ -96,11 +104,24 @@ const callbackUrlsValue = computed(() =>
 			}),
 );
 
+const connectedClientsDescription = computed(() => {
+	if (connectedClientsState.value !== 'ready' || connectedClientsTotal.value === null) {
+		return '—';
+	}
+	return i18n.baseText('settings.mcp.connectedClients.viewAll.description', {
+		adjustToNumber: connectedClientsTotal.value,
+		interpolate: { count: String(connectedClientsTotal.value) },
+	});
+});
+
 const fetchExposedWorkflowsCount = async () => {
+	exposedWorkflowsState.value = 'loading';
 	try {
 		const response = await mcpStore.fetchWorkflowsAvailableForMCP(1, 1);
 		exposedWorkflowsCount.value = response.count;
+		exposedWorkflowsState.value = 'ready';
 	} catch (error) {
+		exposedWorkflowsState.value = 'error';
 		toast.showError(error, i18n.baseText('workflows.list.error.fetching'));
 	}
 };
@@ -115,6 +136,19 @@ const fetchExposedAgentsCount = async () => {
 	}
 };
 
+const fetchConnectedClientsCount = async () => {
+	connectedClientsState.value = 'loading';
+	try {
+		await mcpStore.getAllOAuthClients();
+		const totals = mcpStore.oauthClientTotals;
+		connectedClientsTotal.value = totals.all ?? totals.mine;
+		connectedClientsState.value = 'ready';
+	} catch (error) {
+		connectedClientsState.value = 'error';
+		toast.showError(error, i18n.baseText('settings.mcp.error.fetching.oAuthClients'));
+	}
+};
+
 const onToggleMCPAccess = async (enabled: boolean) => {
 	try {
 		mcpStatusLoading.value = true;
@@ -123,7 +157,7 @@ const onToggleMCPAccess = async (enabled: boolean) => {
 			await Promise.all([
 				fetchExposedWorkflowsCount(),
 				fetchExposedAgentsCount(),
-				fetchoAuthCLients(),
+				fetchConnectedClientsCount(),
 			]);
 		}
 		mcp.trackUserToggledMcpAccess(enabled);
@@ -145,20 +179,6 @@ const onConfirmDisable = async () => {
 	showDisableDialog.value = false;
 	await onToggleMCPAccess(false);
 };
-
-/** Populates the store's client totals so the "N clients have access" count renders. */
-const fetchoAuthCLients = async () => {
-	try {
-		await mcpStore.getAllOAuthClients();
-	} catch (error) {
-		toast.showError(error, i18n.baseText('settings.mcp.error.fetching.oAuthClients'));
-	}
-};
-
-/** Instance-wide count when the user can see it, own count otherwise. */
-const connectedClientsTotal = computed(
-	() => mcpStore.oauthClientTotals.all ?? mcpStore.oauthClientTotals.mine,
-);
 
 const openClientsView = () => {
 	void router.push({ name: MCP_CLIENTS_VIEW });
@@ -204,7 +224,7 @@ onMounted(async () => {
 	const fetches: Array<Promise<unknown>> = [
 		fetchExposedWorkflowsCount(),
 		fetchExposedAgentsCount(),
-		fetchoAuthCLients(),
+		fetchConnectedClientsCount(),
 	];
 	if (canManageMcpInstance.value) {
 		fetches.push(loadRedirectUris());
@@ -320,12 +340,7 @@ onMounted(async () => {
 				<N8nSettingsRowGroup>
 					<N8nSettingsRow
 						:title="i18n.baseText('settings.mcp.connectedClients.viewAll.title')"
-						:description="
-							i18n.baseText('settings.mcp.connectedClients.viewAll.description', {
-								adjustToNumber: connectedClientsTotal,
-								interpolate: { count: String(connectedClientsTotal) },
-							})
-						"
+						:description="connectedClientsDescription"
 						clickable
 						data-test-id="mcp-clients-view-all-row"
 						@click="openClientsView"
