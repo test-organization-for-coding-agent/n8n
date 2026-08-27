@@ -88,6 +88,18 @@ export class MultiMainSetup extends TypedEmitter<MultiMainEvents> {
 
 	registerEventHandlers() {
 		this.metadata.subscribe((handler) => this.attachHandler(handler));
+		this.reconcileCurrentRole();
+	}
+
+	private reconcileCurrentRole() {
+		if (!this.instanceSettings.isLeader) {
+			return;
+		}
+
+		this.logger.debug(
+			`[Instance ID ${this.hostId}] Replaying leader state for registered handlers`,
+		);
+		this.emit('leader-takeover');
 	}
 
 	private attachHandler({ eventHandlerClass, methodName, eventName }: MultiMainEventHandler) {

@@ -39,6 +39,8 @@ type LicenseRefreshCallback = (cert: string) => void;
 export class License implements LicenseProvider {
 	private manager: LicenseManager | undefined;
 
+	private autoRenewalEnabled = false;
+
 	private isShuttingDown = false;
 
 	private refreshCallbacks: LicenseRefreshCallback[] = [];
@@ -102,6 +104,7 @@ export class License implements LicenseProvider {
 		}
 
 		try {
+			this.autoRenewalEnabled = shouldRenew;
 			this.manager = new LicenseManager({
 				server,
 				tenantId: this.globalConfig.license.tenantId,
@@ -543,12 +546,28 @@ export class License implements LicenseProvider {
 
 	@OnLeaderTakeover()
 	enableAutoRenewals() {
-		this.manager?.enableAutoRenewals();
+		if (!this.manager) {
+			return;
+		}
+
+		if (!this.globalConfig.license.autoRenewalEnabled) {
+			this.logger.warn(LICENSE_RENEWAL_DISABLED_WARNING);
+			return;
+		}
+
+		this.manager.enableAutoRenewals();
+		this.autoRenewalEnabled = true;
+		this.logger.info('License auto-renewals enabled');
 	}
 
 	@OnLeaderStepdown()
 	disableAutoRenewals() {
-		this.manager?.disableAutoRenewals();
+		if (!this.manager) {
+			return;
+		}
+
+		this.manager.disableAutoRenewals();
+		this.autoRenewalEnabled = false;
 	}
 
 	private onExpirySoon() {
