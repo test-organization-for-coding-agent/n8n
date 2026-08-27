@@ -54,7 +54,7 @@ const canManageMcpInstance = computed(() =>
 );
 const canToggleMCP = computed(() => canManageMcpInstance.value && !mcpStore.mcpManagedByEnv);
 
-const exposedWorkflowsCount = ref(0);
+const exposedWorkflowsCount = ref<number | null>(null);
 
 const showCallbackUrlsDialog = ref(false);
 const savingCallbackUrls = ref(false);
@@ -71,21 +71,33 @@ const instanceCapacityNoticeContent = computed(() => {
 	});
 });
 
-const workflowsExposedValue = computed(() =>
-	i18n.baseText('settings.mcp.workflowsExposed.count', {
+const workflowsExposedValue = computed(() => {
+	if (exposedWorkflowsCount.value === null) {
+		return '—';
+	}
+	if (exposedWorkflowsCount.value === -1) {
+		return '!';
+	}
+	return i18n.baseText('settings.mcp.workflowsExposed.count', {
 		adjustToNumber: exposedWorkflowsCount.value,
 		interpolate: { count: String(exposedWorkflowsCount.value) },
-	}),
-);
+	});
+});
 
-const exposedAgentsCount = ref(0);
+const exposedAgentsCount = ref<number | null>(null);
 
-const agentsExposedValue = computed(() =>
-	i18n.baseText('settings.mcp.agentsExposed.count', {
+const agentsExposedValue = computed(() => {
+	if (exposedAgentsCount.value === null) {
+		return '—';
+	}
+	if (exposedAgentsCount.value === -1) {
+		return '!';
+	}
+	return i18n.baseText('settings.mcp.agentsExposed.count', {
 		adjustToNumber: exposedAgentsCount.value,
 		interpolate: { count: String(exposedAgentsCount.value) },
-	}),
-);
+	});
+});
 
 const callbackUrlsValue = computed(() =>
 	mcpStore.allowedRedirectUris.length === 0
@@ -101,6 +113,7 @@ const fetchExposedWorkflowsCount = async () => {
 		const response = await mcpStore.fetchWorkflowsAvailableForMCP(1, 1);
 		exposedWorkflowsCount.value = response.count;
 	} catch (error) {
+		exposedWorkflowsCount.value = -1;
 		toast.showError(error, i18n.baseText('workflows.list.error.fetching'));
 	}
 };
@@ -111,6 +124,7 @@ const fetchExposedAgentsCount = async () => {
 		const response = await mcpStore.fetchAgentsAvailableForMCP(1, 1);
 		exposedAgentsCount.value = response.count;
 	} catch (error) {
+		exposedAgentsCount.value = -1;
 		toast.showError(error, i18n.baseText('settings.mcp.agents.list.error.fetching'));
 	}
 };
@@ -159,6 +173,20 @@ const fetchoAuthCLients = async () => {
 const connectedClientsTotal = computed(
 	() => mcpStore.oauthClientTotals.all ?? mcpStore.oauthClientTotals.mine,
 );
+
+const connectedClientsDescription = computed(() => {
+	const total = connectedClientsTotal.value;
+	if (total === null) {
+		return i18n.baseText('settings.mcp.connectedClients.viewAll.description.loading');
+	}
+	if (total === -1) {
+		return 'Failed to load connected clients';
+	}
+	return i18n.baseText('settings.mcp.connectedClients.viewAll.description', {
+		adjustToNumber: total,
+		interpolate: { count: String(total) },
+	});
+});
 
 const openClientsView = () => {
 	void router.push({ name: MCP_CLIENTS_VIEW });
@@ -320,12 +348,7 @@ onMounted(async () => {
 				<N8nSettingsRowGroup>
 					<N8nSettingsRow
 						:title="i18n.baseText('settings.mcp.connectedClients.viewAll.title')"
-						:description="
-							i18n.baseText('settings.mcp.connectedClients.viewAll.description', {
-								adjustToNumber: connectedClientsTotal,
-								interpolate: { count: String(connectedClientsTotal) },
-							})
-						"
+						:description="connectedClientsDescription"
 						clickable
 						data-test-id="mcp-clients-view-all-row"
 						@click="openClientsView"

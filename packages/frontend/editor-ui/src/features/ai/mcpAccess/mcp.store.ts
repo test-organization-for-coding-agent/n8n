@@ -50,7 +50,7 @@ export const useMCPStore = defineStore(MCP_STORE, () => {
 	const oauthClients = ref<OAuthClientResponseDto[]>([]);
 	const oauthClientScopeTools = ref<Record<string, string[]> | undefined>(undefined);
 	const oauthClientsOwnership = ref<'mine' | 'all'>('mine');
-	const oauthClientTotals = ref<{ mine: number; all?: number }>({ mine: 0 });
+	const oauthClientTotals = ref<{ mine: number | null; all?: number | null }>({ mine: null });
 	const oauthClientsPage = ref(0);
 	const oauthClientsPageSize = ref(10);
 	const oauthClientsFilters = ref<OAuthClientFilters>({ ...EMPTY_OAUTH_CLIENT_FILTERS });
@@ -271,36 +271,44 @@ export const useMCPStore = defineStore(MCP_STORE, () => {
 	async function getAllOAuthClients(): Promise<OAuthClientResponseDto[]> {
 		const seq = ++oauthClientsRequestSeq;
 		const filters = oauthClientsFilters.value;
-		const response = await fetchOAuthClients(rootStore.restApiContext, {
-			ownership: oauthClientsOwnership.value,
-			skip: oauthClientsPage.value * oauthClientsPageSize.value,
-			take: oauthClientsPageSize.value,
-			name: filters.search.trim() || undefined,
-			ownerId: filters.ownerId ?? undefined,
-			type: filters.type ?? undefined,
-			connected: filters.connected ?? undefined,
-		});
+		try {
+			const response = await fetchOAuthClients(rootStore.restApiContext, {
+				ownership: oauthClientsOwnership.value,
+				skip: oauthClientsPage.value * oauthClientsPageSize.value,
+				take: oauthClientsPageSize.value,
+				name: filters.search.trim() || undefined,
+				ownerId: filters.ownerId ?? undefined,
+				type: filters.type ?? undefined,
+				connected: filters.connected ?? undefined,
+			});
 
-		// A newer request (tab switch, search, pagination) superseded this one
-		// while it was in flight; drop the stale response so it can't overwrite
-		// the current selection.
-		if (seq !== oauthClientsRequestSeq) return response.data;
+			// A newer request (tab switch, search, pagination) superseded this one
+			// while it was in flight; drop the stale response so it can't overwrite
+			// the current selection.
+			if (seq !== oauthClientsRequestSeq) return response.data;
 
-		// Clamp to the last page when the requested one shrank away (e.g. after a revoke)
-		if (response.data.length === 0 && response.count > 0 && oauthClientsPage.value > 0) {
-			oauthClientsPage.value = Math.max(
-				0,
-				Math.ceil(response.count / oauthClientsPageSize.value) - 1,
-			);
-			return await getAllOAuthClients();
+			// Clamp to the last page when the requested one shrank away (e.g. after a revoke)
+			if (response.data.length === 0 && response.count > 0 && oauthClientsPage.value > 0) {
+				oauthClientsPage.value = Math.max(
+					0,
+					Math.ceil(response.count / oauthClientsPageSize.value) - 1,
+				);
+				return await getAllOAuthClients();
+			}
+
+			oauthClients.value = response.data;
+			oauthClientScopeTools.value = response.scopeTools;
+			oauthClientTotals.value = response.totals;
+			oauthClientsCount.value = response.count;
+			oauthClientOwners.value = response.owners ?? [];
+			return response.data;
+		} catch (error) {
+			// Only update totals to error state if this is the latest request
+			if (seq === oauthClientsRequestSeq) {
+				oauthClientTotals.value = { mine: -1, all: -1 };
+			}
+			throw error;
 		}
-
-		oauthClients.value = response.data;
-		oauthClientScopeTools.value = response.scopeTools;
-		oauthClientTotals.value = response.totals;
-		oauthClientsCount.value = response.count;
-		oauthClientOwners.value = response.owners ?? [];
-		return response.data;
 	}
 
 	async function setOAuthClientsOwnership(ownership: 'mine' | 'all'): Promise<void> {

@@ -75,18 +75,22 @@ const offeredScopes = computed(() =>
 
 // Badges show the unfiltered totals so a search-narrowed "Mine (0)" doesn't read
 // as "no connected clients" when there are clients that just don't match.
-const tabOptions = computed<Array<TabOptions<'mine' | 'all'>>>(() => [
-	{
-		label: i18n.baseText('settings.mcp.oAuthClients.tabs.mine'),
-		value: 'mine' as const,
-		tag: String(mcpStore.oauthClientTotals.mine),
-	},
-	{
-		label: i18n.baseText('settings.mcp.oAuthClients.tabs.all'),
-		value: 'all' as const,
-		tag: String(mcpStore.oauthClientTotals.all ?? 0),
-	},
-]);
+const tabOptions = computed<Array<TabOptions<'mine' | 'all'>>>(() => {
+	const mineValue = mcpStore.oauthClientTotals.mine;
+	const allValue = mcpStore.oauthClientTotals.all ?? mineValue;
+	return [
+		{
+			label: i18n.baseText('settings.mcp.oAuthClients.tabs.mine'),
+			value: 'mine' as const,
+			tag: mineValue === null ? '—' : mineValue === -1 ? '!' : String(mineValue),
+		},
+		{
+			label: i18n.baseText('settings.mcp.oAuthClients.tabs.all'),
+			value: 'all' as const,
+			tag: allValue === null ? '—' : allValue === -1 ? '!' : String(allValue),
+		},
+	];
+});
 
 // Local UI state of the search + popover; every change is emitted so the
 // parent can push it to the store and refetch server-side.
@@ -111,7 +115,12 @@ const totalClients = computed(
 // still gets the tabs. A search that returns nothing keeps the toolbar
 // (hasActiveFilters) so the user can clear it.
 const showEmptyState = computed(
-	() => props.clients.length === 0 && totalClients.value === 0 && !hasActiveFilters.value,
+	() =>
+		props.clients.length === 0 &&
+		totalClients.value === 0 &&
+		!hasActiveFilters.value &&
+		totalClients.value !== null &&
+		totalClients.value !== -1,
 );
 
 function onFiltersChange(newFilters: OAuthClientFilters) {

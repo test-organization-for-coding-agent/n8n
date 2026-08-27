@@ -3272,6 +3272,7 @@
 	"settings.mcp.connectedClients.description": "Assistants and IDEs connected to this instance over MCP, what they can access, and when they were last active.",
 	"settings.mcp.connectedClients.viewAll.title": "All connected clients",
 	"settings.mcp.connectedClients.viewAll.description": "{count} client has access | {count} clients have access",
+	"settings.mcp.connectedClients.viewAll.description.loading": "Loading connected clients…",
 	"settings.mcp.connectedClients.viewAll.action": "View all",
 	"settings.mcp.connectedClients.empty.title": "No clients connected yet",
 	"settings.mcp.connectedClients.empty.description": "Clients you connect will appear here.",
