@@ -54,6 +54,9 @@ const agentsModuleActive = computed(() => settingsStore.isModuleActive('agents')
 const mcpStatusLoading = ref(false);
 const showDisableDialog = ref(false);
 const isLoadingClients = ref(true);
+const isClientsLoadFailed = ref(false);
+const isLoadingWorkflows = ref(true);
+const isWorkflowsLoadFailed = ref(false);
 
 const canManageMcpInstance = computed(() =>
 	hasPermission(['rbac'], { rbac: { scope: 'mcp:manage' } }),
@@ -93,14 +96,17 @@ const instanceCapacityNoticeContent = computed(() => {
 	});
 });
 
-const workflowsExposedValue = computed(() =>
-	exposedWorkflowsCount.value === null
+const workflowsExposedValue = computed(() => {
+	if (isLoadingWorkflows.value || isWorkflowsLoadFailed.value) {
+		return UNKNOWN_COUNT_VALUE;
+	}
+	return exposedWorkflowsCount.value === null
 		? UNKNOWN_COUNT_VALUE
 		: i18n.baseText('settings.mcp.workflowsExposed.count', {
 				adjustToNumber: exposedWorkflowsCount.value,
 				interpolate: { count: String(exposedWorkflowsCount.value) },
-			}),
-);
+			});
+});
 
 const exposedAgentsCount = ref<number | null>(null);
 
@@ -123,11 +129,16 @@ const callbackUrlsValue = computed(() =>
 );
 
 const fetchExposedWorkflowsCount = async () => {
+	isLoadingWorkflows.value = true;
+	isWorkflowsLoadFailed.value = false;
 	try {
 		const response = await mcpStore.fetchWorkflowsAvailableForMCP(1, 1);
 		exposedWorkflowsCount.value = response.count;
 	} catch (error) {
+		isWorkflowsLoadFailed.value = true;
 		toast.showError(error, i18n.baseText('workflows.list.error.fetching'));
+	} finally {
+		isLoadingWorkflows.value = false;
 	}
 };
 
@@ -175,11 +186,14 @@ const onConfirmDisable = async () => {
 /** Populates the store's client totals so the "N clients have access" count renders. */
 const fetchoAuthCLients = async () => {
 	isLoadingClients.value = true;
+	isClientsLoadFailed.value = false;
 	try {
 		await mcpStore.getAllOAuthClients();
-		isLoadingClients.value = false;
 	} catch (error) {
+		isClientsLoadFailed.value = true;
 		toast.showError(error, i18n.baseText('settings.mcp.error.fetching.oAuthClients'));
+	} finally {
+		isLoadingClients.value = false;
 	}
 };
 
@@ -365,7 +379,7 @@ onMounted(async () => {
 					<N8nSettingsRow
 						:title="i18n.baseText('settings.mcp.connectedClients.viewAll.title')"
 						:description="
-							isLoadingClients
+							isLoadingClients || isClientsLoadFailed
 								? UNKNOWN_COUNT_VALUE
 								: i18n.baseText('settings.mcp.connectedClients.viewAll.description', {
 										adjustToNumber: connectedClientsTotal,
